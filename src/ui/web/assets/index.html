@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>procgraph</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='8' cy='16' r='5' fill='%237c93ff'/%3E%3Ccircle cx='24' cy='8' r='5' fill='%233fcf7f'/%3E%3Ccircle cx='24' cy='24' r='5' fill='%23f0b429'/%3E%3Cpath d='M12 14 L20 9 M12 18 L20 23' stroke='%238b91a1' stroke-width='2'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><span class="logo" aria-hidden="true"></span>procgraph</div>
+    <div class="run-title"><strong id="title"></strong><span class="chip" id="profile" hidden></span></div>
+    <div class="spacer"></div>
+    <div class="banner" id="banner" hidden></div>
+    <span class="conn" id="conn" data-state="connecting">connecting</span>
+    <button class="btn danger" id="stop-all" title="Stop every process and exit procgraph">Stop all</button>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="side-top">
+        <input id="filter" type="search" placeholder="Filter tasks" autocomplete="off" spellcheck="false">
+      </div>
+      <button class="row all-row" id="all-row" type="button">
+        <span class="dot all-dot"></span><span class="name">All output</span><span class="aux" id="counts"></span>
+      </button>
+      <nav id="tasks" aria-label="Tasks"></nav>
+    </aside>
+
+    <main class="content">
+      <div class="toolbar">
+        <div class="task-head">
+          <span class="dot" id="sel-dot"></span>
+          <h1 id="sel-name"></h1>
+          <span class="pill" id="sel-state"></span>
+          <span class="meta" id="sel-meta"></span>
+        </div>
+        <div class="actions" id="actions">
+          <button class="btn" data-action="restart" title="Restart (r)">Restart</button>
+          <button class="btn" data-action="restart-tree" title="Restart this task and everything that depends on it">Restart + dependents</button>
+          <button class="btn" id="toggle-run" data-action="stop">Stop</button>
+        </div>
+      </div>
+
+      <div class="tabs">
+        <div class="tablist" role="tablist">
+          <button role="tab" data-tab="logs" aria-selected="true">Logs</button>
+          <button role="tab" data-tab="details" aria-selected="false">Details</button>
+          <button role="tab" data-tab="graph" aria-selected="false">Graph</button>
+        </div>
+        <div class="spacer"></div>
+        <div class="log-tools" id="log-tools">
+          <input id="search" type="search" placeholder="Search output  /" autocomplete="off" spellcheck="false">
+          <label class="toggle"><input type="checkbox" id="follow" checked> Follow</label>
+          <button class="btn ghost" id="clear" title="Clear this task's stored output">Clear</button>
+        </div>
+      </div>
+
+      <section class="pane logs" id="tab-logs"><div id="log" class="log"></div><div class="empty" id="log-empty" hidden></div></section>
+      <section class="pane details" id="tab-details" hidden></section>
+      <section class="pane graph" id="tab-graph" hidden><svg id="graph" role="img" aria-label="Task dependency graph"></svg></section>
+    </main>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

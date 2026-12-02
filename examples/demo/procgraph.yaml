@@ -1,0 +1,128 @@
+# A self-contained demo that only needs `sh`. Try:
+#   procgraph run              # the `default` target, in the TUI
+#   procgraph run --web        # ...plus the dashboard on http://127.0.0.1:4545
+#   procgraph run build --ui plain
+#   procgraph run --profile test
+#   procgraph graph dev
+# Then edit files under src/ or docs/ to see watchers re-run tasks.
+version: 1
+
+env:
+  APP_PORT: 3000
+  OUT_DIR: ./.out
+
+profiles:
+  test:
+    description: Separate output directory and port, as a test environment would use
+    env:
+      APP_PORT: 3100
+      OUT_DIR: ./.out-test
+
+tasks:
+  clean:
+    description: Remove previous build output
+    cmd: rm -rf "$OUT_DIR" && mkdir -p "$OUT_DIR" && echo "cleaned $OUT_DIR"
+
+  compile:
+    description: A watch-mode compiler per package; restarts when its sources change
+    matrix:
+      pkg: [core, api, web]
+    name: compile:${pkg}
+    kind: service
+    depends_on: clean
+    cmd: |
+      echo "compiling ${pkg}..."
+      sleep 1
+      mkdir -p "$OUT_DIR/${pkg}" && cp -R src/${pkg}/. "$OUT_DIR/${pkg}/"
+      echo "Successfully compiled ${pkg}"
+      while sleep 3600; do :; done
+    ready_on: Successfully compiled
+    watch: src/${pkg}/**
+
+  reset-db:
+    description: Recreate the database (only runs when migrate needs it)
+    cmd: mkdir -p "$OUT_DIR" && touch "$OUT_DIR/db" && echo "created a fresh database"
+
+  migrate:
+    description: Fails on a clean checkout, recovers by running reset-db first
+    depends_on: clean
+    cmd: |
+      if [ ! -f "$OUT_DIR/db" ]; then echo "error: database does not exist" >&2; exit 1; fi
+      for n in 001 002 003; do echo "applied migration $n"; sleep 0.2; done
+    retry:
+      attempts: 1
+      before: reset-db
+
+  api:
+    description: API server; restarts when its compiled output changes
+    kind: service
+    depends_on: [compile:core, compile:api, migrate]
+    restart: on-failure
+    ready_on: listening on
+    ready_timeout: 20s
+    watch:
+      paths: $OUT_DIR/api/**
+      debounce: 500ms
+    cmd: |
+      echo "booting api with $(ls "$OUT_DIR/api" | wc -l | tr -d ' ') module(s)"
+      sleep 1
+      echo "listening on :$APP_PORT"
+      while true; do sleep 3; echo "GET /health 200 $(date +%T)"; done
+
+  web:
+    description: Frontend dev server with colored output
+    kind: service
+    depends_on: compile:web
+    ready_on: compiled successfully
+    cmd: |
+      printf '\033[36mwebpack\033[0m building...\n'
+      sleep 1.5
+      printf '\033[32mcompiled successfully\033[0m in \033[1m1.5s\033[0m\n'
+      while sleep 3600; do :; done
+
+  worker:
+    description: Crashes every few seconds to show restart with backoff
+    kind: service
+    restart: on-failure
+    depends_on: migrate
+    cmd: |
+      echo "worker started (pid $$)"
+      sleep 4
+      echo "worker crashed: connection reset" >&2
+      exit 1
+
+  docs:
+    description: Re-runs whenever docs/ changes
+    watch: docs
+    cmd: echo "built docs from $(ls docs | wc -l | tr -d ' ') page(s)"
+
+  cdn-upload:
+    description: Only runs when CDN_URL is set (try --set CDN_URL=https://cdn.example)
+    depends_on: compile:web
+    when:
+      env_set: CDN_URL
+    cmd: echo "uploading assets to $CDN_URL"
+
+  bundle:
+    description: Production bundle (a plain one-shot)
+    depends_on: clean
+    cmd: for chunk in vendor app styles; do echo "bundling $chunk"; sleep 0.3; done
+
+  e2e:
+    description: Runs end-to-end specs against the api
+    depends_on: api
+    cmd: for spec in login checkout search; do echo "✓ $spec"; sleep 0.4; done
+
+targets:
+  default: [dev]
+  dev:
+    description: Local development
+    tasks: [api, web, worker, docs, cdn-upload]
+    ready_message: App ready at http://localhost:${APP_PORT}
+  build:
+    description: One-shot build; exits when done
+    tasks: [bundle, migrate]
+  test:
+    description: Servers plus e2e specs against an isolated environment
+    profile: test
+    tasks: [api, e2e]

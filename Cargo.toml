@@ -1,0 +1,29 @@
+[package]
+name = "procgraph"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Run a dependency graph of processes with a TUI and web dashboard"
+
+[dependencies]
+ansi-to-tui = "9.0.0"
+anyhow = "1.0.105"
+axum = { version = "0.8.9", features = ["ws"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+crossterm = { version = "0.29.0", features = ["event-stream"] }
+futures = "0.3.34"
+globset = "0.4.22"
+indexmap = { version = "2.14.2", features = ["serde"] }
+nix = { version = "0.32.0", features = ["signal", "process"] }
+notify = "9.0.0"
+ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
+regex = "1.13.2"
+serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde_json = "1.0.154"
+strip-ansi-escapes = "0.2.1"
+tokio = { version = "1.54.1", features = ["full"] }
+yaml_serde = "0.10.7"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio-tungstenite = "0.30.0"

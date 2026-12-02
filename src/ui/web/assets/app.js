@@ -1,0 +1,698 @@
+'use strict';
+
+const $ = (sel) => document.querySelector(sel);
+const MAX_LINES = 5000;
+const TAIL = 2000;
+const TASK_COLORS = ['var(--a6)', 'var(--a5)', 'var(--a3)', 'var(--a2)', 'var(--a4)', 'var(--a9)'];
+const SETTLED = new Set(['idle', 'skipped', 'succeeded', 'failed', 'blocked', 'stopped']);
+const LABELS = { succeeded: 'done' };
+
+const state = {
+  plan: null,
+  statuses: [],
+  run: {},
+  selected: 'all',
+  tab: 'logs',
+  lines: [],
+  pending: null,
+  search: '',
+  follow: true,
+  filter: '',
+  everConnected: false,
+};
+
+// ---------- helpers ----------
+
+function esc(s) {
+  return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+}
+
+function fmtDur(ms) {
+  if (ms < 1000) return `${ms}ms`;
+  if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
+  const s = Math.floor(ms / 1000);
+  if (s < 3600) return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`;
+  return `${Math.floor(s / 3600)}h${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}m`;
+}
+
+function elapsed(st) {
+  if (!st.started_at) return '';
+  const live = st.state === 'running' || st.state === 'ready' || st.state === 'stopping';
+  const end = live ? Date.now() : st.ended_at;
+  return end ? fmtDur(Math.max(0, end - st.started_at)) : '';
+}
+
+function label(s) {
+  return LABELS[s] || s;
+}
+
+function fmtTime(ts) {
+  const d = new Date(ts);
+  return d.toTimeString().slice(0, 8);
+}
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') node.className = v;
+    else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null && v !== false) node.setAttribute(k, v);
+  }
+  for (const c of children) if (c !== null && c !== undefined) node.append(c);
+  return node;
+}
+
+// ---------- ANSI → HTML ----------
+
+const SGR = /\x1b\[([0-9;?]*)([A-Za-z])/g;
+const OSC = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+
+function xterm256(n) {
+  if (n >= 232) {
+    const v = 8 + (n - 232) * 10;
+    return `rgb(${v},${v},${v})`;
+  }
+  n -= 16;
+  const c = (v) => (v ? 55 + v * 40 : 0);
+  return `rgb(${c(Math.floor(n / 36))},${c(Math.floor(n / 6) % 6)},${c(n % 6)})`;
+}
+
+function applySgr(st, params) {
+  const p = params === '' ? [0] : params.split(';').map((x) => Number(x) || 0);
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (c === 0) { st.fg = st.bg = null; st.b = st.d = st.i = st.u = false; }
+    else if (c === 1) st.b = true;
+    else if (c === 2) st.d = true;
+    else if (c === 3) st.i = true;
+    else if (c === 4) st.u = true;
+    else if (c === 22) st.b = st.d = false;
+    else if (c === 23) st.i = false;
+    else if (c === 24) st.u = false;
+    else if (c >= 30 && c <= 37) st.fg = c - 30;
+    else if (c === 39) st.fg = null;
+    else if (c >= 40 && c <= 47) st.bg = c - 40;
+    else if (c === 49) st.bg = null;
+    else if (c >= 90 && c <= 97) st.fg = c - 90 + 8;
+    else if (c >= 100 && c <= 107) st.bg = c - 100 + 8;
+    else if (c === 38 || c === 48) {
+      let val = null;
+      if (p[i + 1] === 5) { const n = p[i + 2]; val = n < 16 ? n : xterm256(n); i += 2; }
+      else if (p[i + 1] === 2) { val = `rgb(${p[i + 2]},${p[i + 3]},${p[i + 4]})`; i += 4; }
+      if (c === 38) st.fg = val; else st.bg = val;
+    }
+  }
+}
+
+function span(text, st) {
+  if (!text) return '';
+  const cls = [];
+  const style = [];
+  if (st.b) cls.push('b');
+  if (st.d) cls.push('d');
+  if (st.i) cls.push('i');
+  if (st.u) cls.push('u');
+  if (typeof st.fg === 'number') cls.push(`f${st.fg}`); else if (st.fg) style.push(`color:${st.fg}`);
+  if (typeof st.bg === 'number') cls.push(`g${st.bg}`); else if (st.bg) style.push(`background:${st.bg}`);
+  const t = esc(text);
+  if (!cls.length && !style.length) return t;
+  return `<span${cls.length ? ` class="${cls.join(' ')}"` : ''}${style.length ? ` style="${style.join(';')}"` : ''}>${t}</span>`;
+}
+
+function ansiToHtml(text) {
+  text = text.replace(OSC, '');
+  const st = {};
+  let out = '';
+  let last = 0;
+  for (const m of text.matchAll(SGR)) {
+    out += span(text.slice(last, m.index), st);
+    last = m.index + m[0].length;
+    if (m[2] === 'm') applySgr(st, m[1]);
+  }
+  return out + span(text.slice(last), st);
+}
+
+function stripAnsi(text) {
+  return text.replace(OSC, '').replace(SGR, '');
+}
+
+// ---------- API ----------
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  if (!res.ok) throw new Error(`${res.status} ${path}`);
+  return res.status === 202 ? null : res.json();
+}
+
+function act(id, action) {
+  return api(`/api/tasks/${id}/${action}`, { method: 'POST' }).catch(console.error);
+}
+
+// ---------- rendering: header ----------
+
+function renderHeader() {
+  const { plan } = state;
+  $('#title').textContent = plan.title;
+  document.title = `${plan.title} · procgraph`;
+  const prof = $('#profile');
+  prof.hidden = !plan.profile;
+  prof.textContent = plan.profile ? `profile ${plan.profile}` : '';
+  renderBanner();
+}
+
+function renderBanner() {
+  const b = $('#banner');
+  const run = state.run;
+  let text = '';
+  let kind = 'ok';
+  if (run.stopped) { text = 'procgraph has stopped'; kind = 'stop'; }
+  else if (run.shutting_down) { text = 'Stopping…'; kind = 'stop'; }
+  else if (run.finished === true) text = '✓ All tasks finished';
+  else if (run.finished === false) { text = '✗ Finished with failures'; kind = 'fail'; }
+  else if (run.ready) text = `✓ ${state.plan.ready_message || 'Ready'}`;
+  b.hidden = !text;
+  b.textContent = text;
+  b.dataset.kind = kind;
+  $('#stop-all').disabled = !!(run.shutting_down || run.stopped);
+}
+
+function setConn(s) {
+  const c = $('#conn');
+  c.dataset.state = s;
+  c.textContent = { live: 'live', down: 'disconnected', connecting: 'connecting' }[s];
+}
+
+// ---------- rendering: sidebar ----------
+
+function renderTasks() {
+  const nav = $('#tasks');
+  nav.textContent = '';
+  const f = state.filter.toLowerCase();
+  state.plan.layers.forEach((layer, n) => {
+    const ids = layer.filter((id) => !f || state.plan.tasks[id].name.toLowerCase().includes(f));
+    if (!ids.length) return;
+    nav.append(el('div', { class: 'layer-label' }, `Layer ${n}`));
+    for (const id of ids) nav.append(taskRow(id));
+  });
+  renderSelection();
+  renderCounts();
+}
+
+function taskRow(id) {
+  const t = state.plan.tasks[id];
+  const tags = [];
+  if (t.kind === 'service') tags.push('svc');
+  if (t.watch) tags.push('watch');
+  const row = el(
+    'button',
+    { class: 'row', type: 'button', 'data-id': id, title: t.description || t.name, onclick: () => select(id) },
+    el('span', { class: 'dot' }),
+    el('span', { class: 'name' }, t.name),
+    ...tags.map((x) => el('span', { class: 'tag' }, x)),
+    el('span', { class: 'badge' }),
+    el('span', { class: 'aux' }),
+  );
+  updateRow(row, id);
+  return row;
+}
+
+function updateRow(row, id) {
+  const st = state.statuses[id];
+  row.querySelector('.dot').className = `dot st-${st.state}`;
+  const live = st.state === 'running' || st.state === 'ready' || st.state === 'succeeded' || st.state === 'failed';
+  row.querySelector('.aux').textContent = live ? elapsed(st) : label(st.state);
+  row.querySelector('.badge').textContent = st.restarts ? `↻${st.restarts}` : '';
+}
+
+function renderRow(id) {
+  const row = document.querySelector(`.row[data-id="${id}"]`);
+  if (row) updateRow(row, id);
+}
+
+function renderCounts() {
+  const ok = state.statuses.filter((s) => ['ready', 'succeeded', 'skipped'].includes(s.state)).length;
+  const failed = state.statuses.filter((s) => s.state === 'failed').length;
+  $('#counts').textContent = `${ok}/${state.statuses.length}${failed ? ` · ${failed} failed` : ''}`;
+}
+
+function renderSelection() {
+  for (const row of document.querySelectorAll('#tasks .row')) {
+    row.setAttribute('aria-current', String(Number(row.dataset.id) === state.selected));
+  }
+  $('#all-row').setAttribute('aria-current', String(state.selected === 'all'));
+}
+
+// ---------- rendering: task head ----------
+
+function renderHead() {
+  const sel = state.selected;
+  const actions = $('#actions');
+  if (sel === 'all') {
+    $('#sel-dot').className = 'dot all-dot';
+    $('#sel-name').textContent = 'All output';
+    $('#sel-state').hidden = true;
+    $('#sel-meta').textContent = `${state.plan.tasks.length} tasks · ${state.plan.layers.length} layers`;
+    actions.hidden = true;
+    return;
+  }
+  const t = state.plan.tasks[sel];
+  const st = state.statuses[sel];
+  $('#sel-dot').className = `dot st-${st.state}`;
+  $('#sel-name').textContent = t.name;
+  const pill = $('#sel-state');
+  pill.hidden = false;
+  pill.textContent = label(st.state);
+  pill.dataset.state = st.state;
+  const meta = [t.kind];
+  if (st.pid) meta.push(`pid ${st.pid}`);
+  const e = elapsed(st);
+  if (e) meta.push(e);
+  if (st.runs > 1) meta.push(`run ${st.runs}`);
+  if (st.restarts) meta.push(`${st.restarts} restarts`);
+  if (st.message) meta.push(st.message);
+  $('#sel-meta').textContent = meta.join(' · ');
+  actions.hidden = false;
+  const stopped = state.run.shutting_down || state.run.stopped;
+  const toggle = $('#toggle-run');
+  const startable = SETTLED.has(st.state) && st.state !== 'skipped';
+  toggle.textContent = startable ? 'Start' : 'Stop';
+  toggle.dataset.action = startable ? 'start' : 'stop';
+  for (const b of actions.querySelectorAll('button')) b.disabled = stopped || st.state === 'skipped';
+}
+
+// ---------- logs ----------
+
+let flushQueued = false;
+let appendQueue = [];
+
+function lineNode(line, showTask) {
+  const node = el('div', { class: `ln ${line.stream}` });
+  node.append(el('span', { class: 'ts' }, fmtTime(line.ts)));
+  if (showTask) {
+    const name = state.plan.tasks[line.task].name;
+    const tk = el('span', { class: 'tk', style: `--c:${TASK_COLORS[line.task % TASK_COLORS.length]}`, onclick: () => select(line.task) }, name);
+    node.append(tk);
+  }
+  const tx = el('span', { class: 'tx' });
+  tx.innerHTML = line.stream === 'system' ? esc(line.text) : ansiToHtml(line.text);
+  node.append(tx);
+  return node;
+}
+
+function matches(line) {
+  return !state.search || stripAnsi(line.text).toLowerCase().includes(state.search);
+}
+
+function renderLogs() {
+  const log = $('#log');
+  log.textContent = '';
+  const showTask = state.selected === 'all';
+  if (showTask) {
+    const w = Math.max(...state.plan.tasks.map((t) => t.name.length));
+    log.style.setProperty('--tkw', `${w}ch`);
+  }
+  const frag = document.createDocumentFragment();
+  const shown = state.lines.filter(matches).slice(-MAX_LINES);
+  for (const l of shown) frag.append(lineNode(l, showTask));
+  log.append(frag);
+  renderEmpty(shown.length === 0);
+  if (state.follow) scrollToBottom();
+}
+
+function renderEmpty(empty) {
+  const e = $('#log-empty');
+  e.hidden = !empty;
+  if (!empty) return;
+  const sel = state.selected;
+  const st = sel === 'all' ? null : state.statuses[sel];
+  e.textContent = state.search
+    ? 'No matching lines.'
+    : st && st.state === 'waiting' ? 'Waiting for dependencies…'
+    : st && st.state === 'skipped' ? `Skipped: ${st.message || ''}`
+    : st && st.state === 'idle' ? 'Not started. This task runs on demand.'
+    : 'No output yet.';
+}
+
+function scheduleFlush() {
+  if (flushQueued) return;
+  flushQueued = true;
+  requestAnimationFrame(flush);
+}
+
+function flush() {
+  flushQueued = false;
+  if (state.tab !== 'logs') { appendQueue = []; return; }
+  const log = $('#log');
+  const showTask = state.selected === 'all';
+  const frag = document.createDocumentFragment();
+  let added = 0;
+  for (const l of appendQueue) {
+    if (!matches(l)) continue;
+    frag.append(lineNode(l, showTask));
+    added++;
+  }
+  appendQueue = [];
+  if (!added) return;
+  log.append(frag);
+  while (log.childElementCount > MAX_LINES) log.firstElementChild.remove();
+  renderEmpty(false);
+  if (state.follow) scrollToBottom();
+}
+
+function scrollToBottom() {
+  const pane = $('#tab-logs');
+  pane.scrollTop = pane.scrollHeight;
+}
+
+async function loadLogs() {
+  const sel = state.selected;
+  state.pending = [];
+  const url = sel === 'all' ? `/api/logs?tail=${TAIL}` : `/api/tasks/${sel}/logs?tail=${TAIL}`;
+  let lines;
+  try {
+    lines = await api(url);
+  } catch (e) {
+    state.pending = null;
+    return;
+  }
+  if (sel !== state.selected) return;
+  const queued = state.pending || [];
+  state.pending = null;
+  const last = lines.length ? lines[lines.length - 1].seq : 0;
+  state.lines = lines.concat(queued.filter((l) => l.seq > last));
+  renderLogs();
+}
+
+function onLog(line) {
+  if (state.selected !== 'all' && line.task !== state.selected) return;
+  if (state.pending) { state.pending.push(line); return; }
+  state.lines.push(line);
+  if (state.lines.length > MAX_LINES * 2) state.lines.splice(0, state.lines.length - MAX_LINES);
+  appendQueue.push(line);
+  scheduleFlush();
+}
+
+// ---------- details ----------
+
+function taskLinks(ids) {
+  if (!ids.length) return document.createTextNode('—');
+  const frag = document.createDocumentFragment();
+  ids.forEach((id, i) => {
+    if (i) frag.append(', ');
+    frag.append(el('button', { class: 'link', type: 'button', onclick: () => select(id) }, state.plan.tasks[id].name));
+  });
+  return frag;
+}
+
+function dl(rows) {
+  const list = el('dl');
+  for (const [k, v] of rows) {
+    if (v === undefined || v === null || v === '') continue;
+    list.append(el('dt', {}, k), el('dd', {}, v));
+  }
+  return list;
+}
+
+function code(text) {
+  return el('code', {}, text);
+}
+
+function renderDetails() {
+  const pane = $('#tab-details');
+  pane.textContent = '';
+  const { plan } = state;
+  if (state.selected === 'all') {
+    pane.append(
+      dl([
+        ['Run', plan.title],
+        ['Description', plan.description],
+        ['Config', code(plan.config_path)],
+        ['Profile', plan.profile || '—'],
+        ['Root tasks', taskLinks(plan.roots)],
+        ['Shell', code(plan.settings.shell.join(' '))],
+        ['Ready message', plan.ready_message],
+      ]),
+    );
+    return;
+  }
+  const t = plan.tasks[state.selected];
+  const st = state.statuses[state.selected];
+  const kind = t.kind === 'service' ? `service · restart ${t.restart}` : 'oneshot';
+  pane.append(
+    dl([
+      ['Description', t.description],
+      ['Kind', kind],
+      ['State', `${label(st.state)}${st.message ? ` — ${st.message}` : ''}`],
+      ['Working dir', code(t.cwd)],
+      ['Depends on', taskLinks(t.deps)],
+      ['Needed by', taskLinks(t.dependents)],
+      ['Ready when', t.ready_on ? code(`/${t.ready_on}/`) : t.kind === 'service' ? 'as soon as it starts' : 'it exits 0'],
+      ['Fails when', t.fail_on ? code(`/${t.fail_on}/`) : null],
+      ['Ready timeout', t.ready_timeout ? fmtDur(t.ready_timeout) : null],
+      ['Watch', t.watch ? `${t.watch.paths.join(', ')} (debounce ${fmtDur(t.watch.debounce)})` : null],
+      ['Ignore', t.watch && t.watch.ignore.length ? t.watch.ignore.join(', ') : null],
+      ['Retry', t.retry ? `${t.retry.attempts}×${t.retry.before !== null ? ` after ${plan.tasks[t.retry.before].name}` : ''}` : null],
+      ['Skipped', t.skip],
+      ['Starts', t.autostart ? 'automatically' : 'on demand'],
+      ['Stop timeout', fmtDur(t.stop_timeout)],
+      ['Runs', `${st.runs}${st.restarts ? ` (${st.restarts} automatic restarts)` : ''}`],
+      ['Exit code', st.exit_code !== null ? String(st.exit_code) : null],
+    ]),
+  );
+  pane.append(el('h2', {}, 'Command'), el('pre', {}, t.cmd.trimEnd()));
+  const env = Object.entries(t.env);
+  if (env.length) {
+    const table = el('table');
+    for (const [k, v] of env) table.append(el('tr', {}, el('td', {}, k), el('td', {}, v)));
+    pane.append(el('h2', {}, 'Environment (from config)'), table);
+  }
+}
+
+// ---------- graph ----------
+
+const NS = 'http://www.w3.org/2000/svg';
+function svg(tag, attrs = {}, ...children) {
+  const node = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v);
+  }
+  for (const c of children) node.append(c);
+  return node;
+}
+
+function layoutGraph() {
+  const { plan } = state;
+  const pos = new Map();
+  const order = plan.layers.map((l) => l.slice());
+  // One barycenter pass to reduce edge crossings.
+  for (let n = 1; n < order.length; n++) {
+    const prevIndex = new Map(order[n - 1].map((id, i) => [id, i]));
+    const score = (id) => {
+      const ds = plan.tasks[id].deps.filter((d) => prevIndex.has(d));
+      return ds.length ? ds.reduce((a, d) => a + prevIndex.get(d), 0) / ds.length : Infinity;
+    };
+    order[n].sort((a, b) => score(a) - score(b));
+  }
+  const longest = Math.max(...plan.tasks.map((t) => t.name.length), 8);
+  const w = Math.min(260, longest * 7.4 + 44);
+  const h = 44;
+  const gapX = 70;
+  const gapY = 14;
+  const top = 34;
+  order.forEach((layer, n) => {
+    layer.forEach((id, i) => pos.set(id, { x: 8 + n * (w + gapX), y: top + i * (h + gapY) }));
+  });
+  const width = 16 + order.length * (w + gapX) - gapX;
+  const height = top + Math.max(...order.map((l) => l.length)) * (h + gapY);
+  return { pos, w, h, gapX, width, height, order };
+}
+
+function renderGraph() {
+  const g = $('#graph');
+  g.textContent = '';
+  const { plan } = state;
+  const L = layoutGraph();
+  g.setAttribute('width', L.width);
+  g.setAttribute('height', L.height);
+  g.setAttribute('viewBox', `0 0 ${L.width} ${L.height}`);
+  L.order.forEach((_, n) => {
+    g.append(svg('text', { class: 'layer', x: 8 + n * (L.w + L.gapX), y: 16 }, `Layer ${n}`));
+  });
+  const sel = state.selected;
+  for (const t of plan.tasks) {
+    const b = L.pos.get(t.id);
+    for (const d of t.deps) {
+      const a = L.pos.get(d);
+      const x1 = a.x + L.w, y1 = a.y + L.h / 2, x2 = b.x, y2 = b.y + L.h / 2;
+      const dx = Math.max(24, (x2 - x1) / 2);
+      const hot = sel === t.id || sel === d;
+      g.append(svg('path', { class: `edge${hot ? ' hot' : ''}`, d: `M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}` }));
+    }
+  }
+  for (const t of plan.tasks) {
+    const p = L.pos.get(t.id);
+    const st = state.statuses[t.id];
+    const node = svg(
+      'g',
+      { class: `node${sel === t.id ? ' sel' : ''}`, transform: `translate(${p.x},${p.y})`, 'data-id': t.id, onclick: () => select(t.id) },
+      svg('rect', { class: 'box', width: L.w, height: L.h, rx: 8 }),
+      svg('rect', { class: `bar st-${st.state}`, x: 0, y: 0, width: 4, height: L.h, rx: 2 }),
+      svg('text', { x: 14, y: 19 }, t.name),
+      svg('text', { class: 'sub', x: 14, y: 34 }, `${label(st.state)}${t.kind === 'service' ? ' · service' : ''}${t.watch ? ' · watch' : ''}`),
+    );
+    g.append(node);
+  }
+}
+
+// ---------- selection & tabs ----------
+
+function select(id) {
+  if (state.selected === id) return;
+  state.selected = id;
+  const name = id === 'all' ? '' : state.plan.tasks[id].name;
+  history.replaceState(null, '', name ? `#${encodeURIComponent(name)}` : location.pathname);
+  state.follow = true;
+  $('#follow').checked = true;
+  renderSelection();
+  renderHead();
+  if (state.tab === 'details') renderDetails();
+  if (state.tab === 'graph') renderGraph();
+  state.lines = [];
+  $('#log').textContent = '';
+  loadLogs();
+}
+
+function setTab(tab) {
+  state.tab = tab;
+  for (const b of document.querySelectorAll('[role="tab"]')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
+  for (const name of ['logs', 'details', 'graph']) $(`#tab-${name}`).hidden = name !== tab;
+  $('#log-tools').style.visibility = tab === 'logs' ? 'visible' : 'hidden';
+  if (tab === 'details') renderDetails();
+  if (tab === 'graph') renderGraph();
+  if (tab === 'logs') renderLogs();
+}
+
+// ---------- live events ----------
+
+let ws;
+function connect() {
+  setConn('connecting');
+  ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/events`);
+  ws.onopen = () => setConn('live');
+  ws.onclose = () => {
+    setConn('down');
+    if (!state.run.stopped) setTimeout(connect, 1500);
+  };
+  ws.onmessage = (m) => onEvent(JSON.parse(m.data));
+}
+
+function onEvent(ev) {
+  switch (ev.type) {
+    case 'snapshot':
+      state.statuses = ev.statuses;
+      state.run = ev.run;
+      for (let i = 0; i < state.statuses.length; i++) renderRow(i);
+      renderCounts();
+      renderHead();
+      renderBanner();
+      if (ev.resync || state.everConnected) loadLogs();
+      state.everConnected = true;
+      break;
+    case 'task':
+      state.statuses[ev.id] = ev.status;
+      renderRow(ev.id);
+      renderCounts();
+      if (ev.id === state.selected) renderHead();
+      if (state.tab === 'graph') renderGraph();
+      if (state.tab === 'details' && ev.id === state.selected) renderDetails();
+      break;
+    case 'log':
+      onLog(ev.line);
+      break;
+    case 'run':
+      state.run = ev.status;
+      renderBanner();
+      renderHead();
+      break;
+  }
+}
+
+function tick() {
+  for (let i = 0; i < state.statuses.length; i++) {
+    const s = state.statuses[i].state;
+    if (s === 'running' || s === 'ready') renderRow(i);
+  }
+  if (state.selected !== 'all') renderHead();
+}
+
+// ---------- wiring ----------
+
+function wire() {
+  $('#all-row').addEventListener('click', () => select('all'));
+  $('#filter').addEventListener('input', (e) => { state.filter = e.target.value; renderTasks(); });
+  for (const b of document.querySelectorAll('[role="tab"]')) b.addEventListener('click', () => setTab(b.dataset.tab));
+  $('#actions').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-action]');
+    if (b && state.selected !== 'all') act(state.selected, b.dataset.action);
+  });
+  $('#stop-all').addEventListener('click', () => {
+    if (confirm('Stop every process and exit procgraph?')) api('/api/shutdown', { method: 'POST' }).catch(console.error);
+  });
+  let searchTimer;
+  $('#search').addEventListener('input', (e) => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { state.search = e.target.value.trim().toLowerCase(); renderLogs(); }, 120);
+  });
+  $('#follow').addEventListener('change', (e) => { state.follow = e.target.checked; if (state.follow) scrollToBottom(); });
+  $('#clear').addEventListener('click', () => {
+    if (state.selected !== 'all') act(state.selected, 'clear-logs');
+    state.lines = [];
+    renderLogs();
+  });
+  const pane = $('#tab-logs');
+  pane.addEventListener('scroll', () => {
+    const atBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 24;
+    if (atBottom !== state.follow) {
+      state.follow = atBottom;
+      $('#follow').checked = atBottom;
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.target.matches('input') || e.metaKey || e.ctrlKey || e.altKey) {
+      if (e.key === 'Escape') e.target.blur();
+      return;
+    }
+    const order = state.plan.layers.flat();
+    const idx = state.selected === 'all' ? -1 : order.indexOf(state.selected);
+    if (e.key === 'j' || e.key === 'ArrowDown') { select(order[Math.min(order.length - 1, idx + 1)]); e.preventDefault(); }
+    else if (e.key === 'k' || e.key === 'ArrowUp') { select(idx <= 0 ? 'all' : order[idx - 1]); e.preventDefault(); }
+    else if (e.key === '/') { setTab('logs'); $('#search').focus(); e.preventDefault(); }
+    else if (e.key === 'r' && state.selected !== 'all') act(state.selected, 'restart');
+    else if (e.key === 'a') select('all');
+    else if (e.key === '1') setTab('logs');
+    else if (e.key === '2') setTab('details');
+    else if (e.key === '3') setTab('graph');
+  });
+}
+
+async function init() {
+  wire();
+  const data = await api('/api/state');
+  state.plan = data.plan;
+  state.statuses = data.statuses;
+  state.run = data.run;
+  const fromHash = decodeURIComponent(location.hash.slice(1));
+  const t = state.plan.tasks.find((x) => x.name === fromHash);
+  state.selected = t ? t.id : 'all';
+  renderHeader();
+  renderTasks();
+  renderHead();
+  connect();
+  await loadLogs();
+  setInterval(tick, 1000);
+}
+
+init().catch((e) => {
+  document.body.textContent = `Failed to load procgraph state: ${e.message}`;
+});

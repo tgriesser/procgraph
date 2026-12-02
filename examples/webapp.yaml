@@ -1,0 +1,181 @@
+# A reference config for a typical Node web app: TypeScript/Babel compilers in watch mode,
+# database migrations, a bundler dev server, an API server, code generation and a test
+# environment. It shows how gulp-style `series`/`parallel` pipelines map onto a dependency
+# graph. It is not runnable on its own (it expects the tools named below); use
+# `procgraph -c examples/webapp.yaml graph dev` to inspect it.
+version: 1
+
+settings:
+  stop_timeout: 8s
+
+env_file:
+  - { path: .env, required: false }
+
+env:
+  NODE_ENV: development
+  SERVER_ENV: development
+  BUILD_DIR: .build
+  PATH: ./node_modules/.bin:${PATH}
+
+profiles:
+  test:
+    description: Separate build dir and databases for end-to-end tests
+    env_file: [{ path: .env.test, required: false }]
+    env:
+      NODE_ENV: test
+      SERVER_ENV: test
+      BUILD_DIR: .build-test
+  e2e:
+    description: Like test, plus fixture loading
+    env: { NODE_ENV: test, SERVER_ENV: test, BUILD_DIR: .build-test }
+
+tasks:
+  clean:
+    cmd: rm -rf "./$BUILD_DIR"
+
+  # One watch-mode compiler per source package. `depends_on: [compile]` waits for all of them.
+  compile:
+    matrix:
+      pkg: [server, api, common, constants]
+    name: compile:${pkg}
+    kind: service
+    depends_on: clean
+    env: { BABEL_ENV: server }
+    cmd: babel ${pkg} --out-dir "./$BUILD_DIR/${pkg}" --extensions .js,.ts,.tsx --watch
+    ready_on: Successfully compiled
+    ready_timeout: 2m
+
+  compile-once:
+    description: Non-watch build of every package (for CI and deploys)
+    matrix:
+      pkg: [server, api, common, constants]
+    name: compile-once:${pkg}
+    depends_on: clean
+    env: { BABEL_ENV: server }
+    cmd: babel ${pkg} --out-dir "./$BUILD_DIR/${pkg}" --extensions .js,.ts,.tsx
+
+  symlinks:
+    cmd: ./scripts/make-symlinks.sh
+    depends_on: compile
+
+  db-password:
+    description: Make sure the local database accepts our credentials
+    cmd: ./scripts/ensure-db-password.sh
+
+  reset-test-db:
+    cmd: node scripts/import-test-db.js
+    when: { profile: [test, e2e] }
+
+  migrate:
+    cmd: yarn -s knex migrate:latest
+    depends_on: db-password
+    env: { DEBUG: "knex*" }
+    retry:
+      attempts: 1
+      before: reset-test-db   # recreate the test DB from scratch if migrating fails
+
+  fixtures:
+    description: Injected into the pipeline only for the e2e profile
+    cmd: node scripts/load-fixtures.js
+    depends_on: migrate
+    when: { profile: e2e }
+
+  storage:
+    description: Local S3-compatible bucket setup
+    cmd: node scripts/init-storage.js
+
+  bundler:
+    kind: service
+    cmd: webpack serve --config webpack.config.js
+    env: { LOCAL_DEV: "1" }
+    ready_on: compiled successfully
+    restart: on-failure
+    when: { env_unset: STATIC_CDN_URL }
+
+  bundle-cdn:
+    description: Production bundle uploaded to a CDN instead of the dev server
+    cmd: webpack --mode production && node scripts/upload-static.js
+    when: { env_set: STATIC_CDN_URL }
+
+  server:
+    kind: service
+    cmd: node "$BUILD_DIR/server/index.js"
+    depends_on: [symlinks, migrate, storage, fixtures]
+    ready_on: started in
+    restart: on-failure
+    # Replaces node-dev/nodemon: restart when compiled output changes.
+    watch:
+      paths: ${BUILD_DIR}/server/**
+      ignore: ${BUILD_DIR}/server/**/*.map
+      debounce: 400ms
+
+  api-docs:
+    description: Regenerate the OpenAPI spec whenever the compiled API changes
+    cmd: node "$BUILD_DIR/server/scripts/generate-swagger.js"
+    depends_on: symlinks
+    watch:
+      paths: ["${BUILD_DIR}/api/**", "${BUILD_DIR}/constants/**"]
+      debounce: 5s
+
+  image-worker:
+    kind: service
+    cwd: services/image-worker
+    cmd: node --watch dist/local-dev.mjs
+    depends_on: image-worker-build
+    ready_on: listening
+
+  image-worker-build:
+    kind: service
+    cwd: services/image-worker
+    cmd: node build.ts --watch
+    ready_on: watching for changes
+
+  test-server:
+    kind: service
+    cmd: node "$BUILD_DIR/server/index.js"
+    env: { APP_TYPE: main }
+    depends_on: [symlinks, migrate, storage]
+    ready_on: listening on port
+    fail_on: "Error: Cannot find module"
+
+  test-api:
+    kind: service
+    cmd: node "$BUILD_DIR/server/index.js"
+    env: { APP_TYPE: api }
+    depends_on: [symlinks, migrate]
+    ready_on: GraphQL server is now running
+
+  build-meta:
+    cmd: node "$BUILD_DIR/server/scripts/generate-build-meta.js"
+    depends_on: symlinks
+
+  build-symlinks:
+    cmd: ./scripts/make-symlinks.sh
+    depends_on: compile-once
+
+  webpack-build:
+    cmd: webpack --mode production
+    depends_on: clean
+
+targets:
+  default: [dev]
+
+  dev:
+    description: Full local development stack
+    tasks: [server, bundler, bundle-cdn, api-docs, image-worker, build-meta]
+    ready_message: Application ready at http://localhost:3000
+
+  e2e:
+    description: The dev stack against the e2e databases, with fixtures
+    profile: e2e
+    tasks: [dev]
+
+  test:
+    description: Servers for browser tests
+    profile: test
+    tasks: [test-server, test-api, bundler, api-docs]
+    ready_message: Ready for browser tests
+
+  build:
+    description: One-shot production build
+    tasks: [build-symlinks, webpack-build, build-meta]

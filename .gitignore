@@ -1,0 +1,4 @@
+target/
+tasks/
+.out/
+.out-test/

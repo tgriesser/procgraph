@@ -1,0 +1,318 @@
+# procgraph
+
+Run a **dependency graph of processes** from one YAML file. procgraph handles three kinds of task:
+
+- **Long-lived services**: dev servers and watch-mode compilers.
+- **One-shot tasks**: clean, migrate, codegen.
+- **File-triggered tasks**: tasks that re-run or restart when files change.
+
+Each task starts as soon as the tasks it depends on are ready. The dashboard shows every task's
+state and output, and lets you stop or restart any one of them. It comes as a terminal UI and
+as a web page.
+
+It replaces hand-ordered `gulp.series(...)`/`gulp.parallel(...)` pipelines and ad-hoc spawn
+helpers. You declare what each task needs, and procgraph works out the order.
+
+```
+ procgraph  dev  9/12 ok                     ✓ App ready at http://localhost:3000  http://127.0.0.1:4545
+ ✓ clean            6ms    │ api ready · pid 83786 · run 2
+ ✓ docs            10ms    │ $ echo "booting api with $(ls "$OUT_DIR/api" | wc -l) module(s)" … (+3 lines)
+ ● compile:core   41.2s    │ booting api with 1 module(s)
+ ● compile:api    12.0s    │ listening on :3000
+ ● compile:web    41.2s    │ ✓ ready in 1.0s
+ ✓ migrate        630ms    │ GET /health 200 16:33:59
+ · reset-db          idle  │ change detected: .out/api/index.js; restarting
+ ● api            10.9s    │
+ ● web            39.6s    │
+ ↻ worker          1.2s ↻3 │
+ – cdn-upload     skipped  │
+ ↑↓ select  a all logs  / search  r restart  R restart +deps  s stop/start  i info  d graph  ? help  q quit
+```
+
+## Building
+
+You need a Rust toolchain (1.88 or newer; edition 2024). If `cargo` isn't found after installing
+with rustup, add `~/.cargo/bin` to your `PATH`.
+
+```sh
+# Debug build: ./target/debug/procgraph
+cargo build
+
+# Optimized build: ./target/release/procgraph
+cargo build --release
+
+# Install onto your PATH (~/.cargo/bin/procgraph)
+cargo install --path .
+
+# Run without installing (everything after -- goes to procgraph)
+cargo run -- -c examples/demo/procgraph.yaml list
+```
+
+## Trying the demo
+
+`examples/demo/` is a small, self-contained project that only needs `sh`. Every feature appears
+in it at least once.
+
+```sh
+cd examples/demo
+
+procgraph run                      # the `default` target in the TUI
+procgraph run --web                # ...and the dashboard at http://127.0.0.1:4545
+procgraph run --ui web             # dashboard plus plain output, no TUI
+procgraph run build --ui plain     # a one-shot target: exits 0/1 when finished, good for CI
+procgraph run --profile test       # same graph with the test profile's env
+procgraph run --set CDN_URL=https://cdn.example   # enables the `cdn-upload` task
+procgraph run api                  # just `api` and everything it depends on
+procgraph run compile              # a whole matrix group
+```
+
+While it runs:
+
+- Edit `src/api/index.js`. `compile:api` rebuilds, and its new output restarts `api`.
+- Edit `docs/intro.md`. `docs` re-runs.
+- Watch `worker` crash and restart with an increasing backoff.
+- On a fresh checkout, `migrate` fails, runs `reset-db`, and then succeeds on retry.
+
+To inspect a config without running it:
+
+```sh
+procgraph list                 # targets, tasks, profiles
+procgraph graph dev            # layered dependency graph
+procgraph graph dev --dot | dot -Tsvg > graph.svg
+procgraph validate             # checks every target and profile
+```
+
+`examples/webapp.yaml` is a larger reference config: compilers, migrations, a bundler, API
+servers, codegen watchers, and test/e2e profiles. It isn't runnable on its own, but you can
+read it or run `procgraph -c examples/webapp.yaml graph e2e`.
+
+## CLI
+
+```
+procgraph [-c FILE] run [NAMES...] [--profile P] [--set K=V]... [--ui auto|tui|plain|web] [--web] [--port N]
+procgraph [-c FILE] graph [NAMES...] [--profile P] [--set K=V]... [--dot]
+procgraph [-c FILE] list
+procgraph [-c FILE] validate
+```
+
+- `NAMES` can be targets, tasks, or matrix groups. With no names, procgraph runs the `default` target.
+- Without `-c`, procgraph uses the nearest `procgraph.yaml` (or `.yml`) in the current directory
+  or a parent. `$PROCGRAPH_CONFIG` also works.
+- `--ui auto` (the default) picks the TUI on a terminal and plain output when piped or when `$CI` is set.
+- `--web` adds the dashboard. `--port 0` picks a free port. The dashboard only listens on 127.0.0.1.
+- Exit codes: `0` on success or when you quit, `1` when a one-shot run finished with failures,
+  `2` on a config error.
+
+## Configuration
+
+```yaml
+version: 1
+
+settings:
+  shell: [sh, -c]        # how `cmd` is run (e.g. [bash, -lc])
+  force_color: true      # sets FORCE_COLOR/CLICOLOR_FORCE for children (output is piped)
+  stop_timeout: 5s       # SIGTERM → SIGKILL grace period
+  port: 4545             # dashboard port
+
+env_file: [.env, { path: .env.local, required: false }]
+env:
+  NODE_ENV: development
+  BUILD_DIR: .build
+  PATH: ./node_modules/.bin:${PATH}
+
+profiles:
+  test:
+    env_file: .env.test
+    env: { NODE_ENV: test, BUILD_DIR: .build-test }
+
+tasks:
+  compile:
+    matrix: { pkg: [server, api] }       # expands to compile:server, compile:api
+    name: compile:${pkg}                  # optional; the default is <task>:<values>
+    kind: service
+    cmd: tsc -p ${pkg} --watch
+    ready_on: "Found 0 errors"
+    depends_on: clean
+
+  server:
+    kind: service
+    cmd: node $BUILD_DIR/server/index.js
+    depends_on: [compile, migrate]        # `compile` = every instance of the group
+    ready_on: listening on
+    restart: on-failure
+    watch: { paths: "$BUILD_DIR/server/**", debounce: 300ms }
+
+targets:
+  default: [dev]
+  dev:
+    tasks: [server, web]
+    ready_message: Open http://localhost:3000
+  test:
+    profile: test
+    tasks: [server]
+```
+
+### Tasks
+
+| field | meaning |
+| --- | --- |
+| `cmd` | Shell command, run with `settings.shell` in its own process group. |
+| `kind` | `oneshot` (default) runs to completion. `service` is long-lived. |
+| `depends_on` | Task names or matrix group names (one or a list). |
+| `ready_on` | Regex matched against each output line with ANSI stripped. The task counts as satisfied once it matches. A service without `ready_on` is satisfied as soon as it starts. |
+| `fail_on` | Regex. A matching line fails the task and stops it. |
+| `ready_timeout` | Fail if `ready_on` hasn't matched in this long (`500ms`, `5s`, `2m`). |
+| `restart` | For services: `never` (default), `on-failure`, or `always`. Backoff starts at 500ms, doubles up to 10s, and resets once the service has stayed up for 10s. |
+| `watch` | Globs (one, a list, or `{ paths, ignore, debounce }`). A change restarts a running task, or re-runs a finished one. Debounce defaults to 300ms. |
+| `retry` | For oneshots: `{ attempts: 1, before: other-task, delay: 500ms }`. `before` must succeed before each retry. |
+| `when` | All conditions must hold, otherwise the task is **skipped**, and skipped tasks count as satisfied. Conditions: `env_set`, `env_unset`, `env: {K: V}`, `file_exists`, `profile`. |
+| `matrix` | Expands the task once per combination of values. |
+| `cwd`, `env`, `env_file` | Per-task working directory and environment. |
+| `stop_timeout` | Per-task override of `settings.stop_timeout`. |
+| `description` | Shown in `list`, the TUI and the dashboard. |
+
+### Targets
+
+A target names the root tasks to run. Their dependencies are pulled in automatically. Targets
+can also list other targets, which is how variants work:
+
+```yaml
+targets:
+  dev:      { tasks: [server, web], ready_message: Ready! }
+  dev:e2e:  { profile: e2e, tasks: [dev, wait-for-indexer] }
+```
+
+A task with `when: { profile: e2e }` is skipped in `dev` and runs in `dev:e2e`. Tasks that
+depend on it don't need to know which variant is running.
+
+A short list (`build: [bundle, migrate]`) also works. `description`, `profile`, `env`,
+`env_file` and `ready_message` are optional.
+
+### Variables and paths
+
+- Env is layered in this order, with later layers winning:
+  1. procgraph's own environment
+  2. top-level `env_file`, then `env`
+  3. the profile's `env_file`, then `env`
+  4. the targets' `env_file`, then `env`
+  5. `--set` overrides
+  6. the task's `env_file`, then `env`
+- Every config-defined variable is exported to the task.
+- In `env` values, `cwd`, `watch`, `env_file`, `when` and `ready_message`, procgraph expands
+  `$VAR`, `${VAR}`, `${VAR:-default}`, `${VAR:?error message}`, and `$$` (a literal `$`).
+- In `cmd`, procgraph only substitutes matrix variables (`${pkg}`). Everything else is left for
+  the shell. That's safe because every config variable is exported, and it means shell code
+  like `for f in *; do echo "$f"; done` works unchanged.
+- `cwd` and `env_file` are relative to the config file. `watch` and `file_exists` are relative to
+  the task's `cwd`.
+
+### Task states
+
+```
+idle → waiting → running → ready / done
+                    ↘ failed → (dependents) blocked
+         restarting ↺   stopping → stopped      skipped
+```
+
+- *Satisfied* means `ready`, `done` or `skipped`. A task starts once all its dependencies are satisfied.
+- A failed or stopped dependency blocks its dependents. Restarting the dependency unblocks them.
+- `idle` tasks are in the plan but only run when needed. Examples: a `retry.before` task, or a
+  task you start by hand.
+- A run is **ready** once every root task is satisfied. At that point procgraph shows the
+  `ready_message`.
+- A run is **finished** when nothing is left running and nothing is being watched.
+
+### Shutdown
+
+Ctrl-C, `q`, **Stop all** in the dashboard, and SIGTERM all shut down the same way:
+
+1. procgraph stops dependents before the tasks they depend on.
+2. Each process group gets SIGTERM, then SIGKILL after `stop_timeout`.
+3. Grandchildren that outlive their parent are cleaned up too.
+4. A second Ctrl-C/`q` kills everything immediately.
+
+## Interfaces
+
+**TUI keys:**
+
+| keys | action |
+| --- | --- |
+| `↑↓` / `j k` | Select a task. |
+| `a` / `tab` | Interleaved logs of all tasks. |
+| `/` | Filter log lines (`esc` clears the filter). |
+| `PgUp` `PgDn` `^u` `^d` `Home` `End` / `f` | Scroll, or follow new output. |
+| `r` | Restart the task. |
+| `R` | Restart the task and everything that depends on it. |
+| `s` | Stop or start the task. |
+| `c` | Clear the visible logs. |
+| `i` / `enter` | Task details: command, env, dependencies, watch globs. |
+| `d` | Dependency graph. |
+| `?` | Help. |
+| `q` | Quit. |
+
+**Dashboard** (`--web`) has:
+
+- A task list grouped by layer.
+- Live logs with ANSI colors, search, and follow mode.
+- Restart, restart with dependents, and stop/start buttons.
+- A details tab (resolved command, env, dependencies, watch globs).
+- A graph tab that draws the DAG colored by state.
+
+Keys: `j/k` select, `a` all output, `/` search, `r` restart, `1/2/3` switch tabs.
+
+**HTTP API**, used by the dashboard and usable from scripts:
+
+```
+GET  /api/state                    plan + statuses + run status
+GET  /api/logs?tail=N              interleaved logs
+GET  /api/tasks/{id}/logs?tail=N
+POST /api/tasks/{id}/{start|stop|restart|restart-tree|clear-logs}
+POST /api/shutdown
+GET  /api/events                   WebSocket: snapshot, then task/log/run events;
+                                   also accepts {"action":"restart","task":3}
+```
+
+## Coming from gulp
+
+| gulp | procgraph |
+| --- | --- |
+| `gulp.series(a, b)` where `b` needs `a` | `b: { depends_on: a }` |
+| `gulp.parallel(a, b)` | Nothing to write: tasks without a dependency between them run concurrently. |
+| `series(watchCompile, server)` that resolves on a "compiled" line | `compile: { kind: service, ready_on: compiled }` and `server: { depends_on: compile }` |
+| `respawnOnCrash` | `restart: on-failure` |
+| nodemon / node-dev restarting on build output | `watch:` on the task |
+| `setTestEnv()` mutating `process.env` | `profiles.test.env` plus `profile: test` on a target |
+| `if (process.env.X) ... else return` | `when: { env_set: X }` |
+| try/catch → reload DB → retry migrations | `retry: { before: reset-db }` |
+| a loop that defines N similar tasks | `matrix:` |
+| `--flags` read from argv | `--set FLAG=1`, read as `$FLAG` / `when: { env: { FLAG: "1" } }` |
+| `dev` vs `dev:e2e` variants built in code | A target that lists another target, plus `when: { profile }` |
+| typing an app's name on stdin to restart it | `r` in the TUI, or the Restart button |
+| `killall node` when shutdown hangs | Process groups and SIGKILL escalation, built in. |
+
+## Development
+
+```sh
+cargo test                                  # unit + integration tests (engine, plan, TUI, web)
+cargo clippy --all-targets -- -D warnings
+cargo fmt
+```
+
+Layout:
+
+| path | contents |
+| --- | --- |
+| `src/config.rs` | YAML schema (serde) |
+| `src/plan.rs` | Selection, env layering, matrix expansion, validation → `Plan` |
+| `src/graph.rs` | Closure, cycle detection, layering |
+| `src/engine.rs` | Supervisor: task state machine, spawning, signals, restarts, retries |
+| `src/watch.rs` | Debounced glob watching (notify + globset) |
+| `src/logs.rs` | Bounded per-task and interleaved log buffers |
+| `src/ui/tui/` | ratatui app (`app.rs` state/keys, `view.rs` drawing) |
+| `src/ui/web/` | axum REST + WebSocket server and the embedded dashboard |
+| `src/ui/plain.rs` | Prefixed line output |
+
+The UIs talk to the engine only through `Command`s (start/stop/restart/shutdown), a broadcast
+stream of `Event`s, and a shared snapshot. Any number of front ends can attach to one run.
+
+Platform: macOS and Linux (it uses Unix process groups and signals).
