@@ -25,6 +25,7 @@ const BACKOFF_MAX: Duration = Duration::from_secs(10);
 /// A service that stayed up this long gets its backoff reset when it crashes.
 const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(10);
 const EVENT_CAPACITY: usize = 16_384;
+const PORT_SCAN_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -87,6 +88,8 @@ impl TaskState {
 pub struct TaskStatus {
     pub state: TaskState,
     pub pid: Option<u32>,
+    /// TCP ports the task's processes are listening on, refreshed every few seconds.
+    pub ports: Vec<u16>,
     pub runs: u32,
     pub restarts: u32,
     pub exit_code: Option<i32>,
@@ -210,12 +213,15 @@ impl Engine {
         let (watch_tx, watch_rx) = mpsc::unbounded_channel();
         let watcher = watch::start(&plan, watch_tx)?;
         let (stopped_tx, stopped_rx) = tokio_watch::channel(false);
+        let (pgids_tx, pgids_rx) = tokio_watch::channel(Vec::new());
+        tokio::spawn(poll_ports(pgids_rx, int_tx.clone()));
         let sup = Supervisor {
             plan,
             published: statuses,
             shared: shared.clone(),
             rt,
             tx: int_tx,
+            pgids: pgids_tx,
             shutting_down: false,
             run_status: RunStatus::default(),
             shutdown_pgids: Vec::new(),
@@ -334,6 +340,8 @@ enum Internal {
     ProbeOk {
         token: u64,
     },
+    /// Listening ports by process group, from [`poll_ports`].
+    Ports(HashMap<i32, Vec<u16>>),
 }
 
 /// Aborts a running `ready_when` poller when dropped.
@@ -375,6 +383,7 @@ impl Rt {
             status: TaskStatus {
                 state,
                 pid: None,
+                ports: Vec::new(),
                 runs: 0,
                 restarts: 0,
                 exit_code: None,
@@ -409,6 +418,8 @@ struct Supervisor {
     rt: Vec<Rt>,
     published: Vec<TaskStatus>,
     tx: mpsc::UnboundedSender<Internal>,
+    /// Process groups of running tasks, for the port scanner.
+    pgids: tokio_watch::Sender<Vec<i32>>,
     shutting_down: bool,
     run_status: RunStatus,
     shutdown_pgids: Vec<i32>,
@@ -784,6 +795,13 @@ impl Supervisor {
                     );
                 }
             }
+            Internal::Ports(found) => {
+                for rt in &mut self.rt {
+                    if let Some(pg) = rt.pgid {
+                        rt.status.ports = found.get(&pg).cloned().unwrap_or_default();
+                    }
+                }
+            }
             Internal::Respawn { token } => {
                 if let Some(task) = self.task_of_token(token) {
                     let rt = &mut self.rt[task];
@@ -805,6 +823,7 @@ impl Supervisor {
         let probe = rt.probe.take();
         rt.pgid = None;
         rt.status.pid = None;
+        rt.status.ports.clear();
         rt.status.exit_code = code;
         rt.status.ended_at = Some(now);
         let uptime = Duration::from_millis(now.saturating_sub(rt.status.started_at.unwrap_or(now)));
@@ -1227,6 +1246,14 @@ impl Supervisor {
     }
 
     fn publish(&mut self) {
+        let pgids: Vec<i32> = self.rt.iter().filter_map(|r| r.pgid).collect();
+        self.pgids.send_if_modified(|cur| {
+            let changed = *cur != pgids;
+            if changed {
+                *cur = pgids;
+            }
+            changed
+        });
         for (i, rt) in self.rt.iter().enumerate() {
             if rt.status != self.published[i] {
                 self.published[i] = rt.status.clone();
@@ -1524,6 +1551,32 @@ fn attach_pty(
         });
     }
     Ok(pty.master)
+}
+
+/// Scans the running tasks' process groups for listening ports until the supervisor exits.
+async fn poll_ports(
+    mut pgids: tokio_watch::Receiver<Vec<i32>>,
+    tx: mpsc::UnboundedSender<Internal>,
+) {
+    loop {
+        let groups = pgids.borrow_and_update().clone();
+        if groups.is_empty() {
+            if pgids.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        let Some(found) = crate::ports::scan(&groups).await else {
+            return;
+        };
+        if tx.send(Internal::Ports(found)).is_err() {
+            return;
+        }
+        tokio::time::sleep(PORT_SCAN_INTERVAL).await;
+        if pgids.has_changed().is_err() {
+            return;
+        }
+    }
 }
 
 fn signal_group(pgid: i32, sig: Signal) {

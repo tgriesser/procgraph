@@ -244,3 +244,36 @@ targets:
     r.until("rebuild", 10, |r| r.runs("consume") == 2).await;
     r.shutdown().await;
 }
+
+#[tokio::test]
+async fn reports_ports_a_task_listens_on() {
+    if std::process::Command::new("lsof")
+        .arg("-v")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipping: lsof isn't installed");
+        return;
+    }
+    let port = free_port();
+    // The listener is a grandchild of the task's shell; it's found by process group.
+    let r = Run::new(&format!(
+        r#"
+tasks:
+  web:
+    kind: service
+    cmd: |
+      (perl -MIO::Socket::INET -e 'my $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => {port}, Listen => 1) or die $!; sleep 60') & wait
+targets:
+  default: [web]
+"#
+    ));
+    let id = r.id("web");
+    r.until("port", 15, |r| r.engine.status(id).ports == vec![port])
+        .await;
+    r.engine.send(Command::Stop(id));
+    r.until("stopped", 10, |r| r.state("web") == TaskState::Stopped)
+        .await;
+    assert!(r.engine.status(id).ports.is_empty());
+    r.shutdown().await;
+}

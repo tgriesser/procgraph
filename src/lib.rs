@@ -6,6 +6,7 @@ pub mod interpolate;
 pub mod logs;
 pub mod metrics;
 pub mod plan;
+pub mod ports;
 pub mod probe;
 pub mod reload;
 pub mod ui;
