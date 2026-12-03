@@ -57,7 +57,9 @@ impl LogStore {
             stream,
             text: Arc::from(text),
         };
-        let q = &mut inner.per_task[task];
+        let Some(q) = inner.per_task.get_mut(task) else {
+            return line;
+        };
         if q.len() == PER_TASK_CAPACITY {
             q.pop_front();
         }
@@ -72,9 +74,8 @@ impl LogStore {
     /// The last `n` lines of one task, or of all tasks interleaved when `task` is `None`.
     pub fn tail(&self, task: Option<usize>, n: usize) -> Vec<LogLine> {
         let inner = self.inner.lock().unwrap();
-        let q = match task {
-            Some(t) => &inner.per_task[t],
-            None => &inner.all,
+        let Some(q) = inner.queue(task) else {
+            return Vec::new();
         };
         q.iter().skip(q.len().saturating_sub(n)).cloned().collect()
     }
@@ -88,9 +89,8 @@ impl LogStore {
         filter: &dyn Fn(&LogLine) -> bool,
     ) -> (Vec<LogLine>, usize) {
         let inner = self.inner.lock().unwrap();
-        let q = match task {
-            Some(t) => &inner.per_task[t],
-            None => &inner.all,
+        let Some(q) = inner.queue(task) else {
+            return (Vec::new(), 0);
         };
         let matching: Vec<&LogLine> = q.iter().filter(|l| filter(l)).collect();
         let total = matching.len();
@@ -106,7 +106,9 @@ impl LogStore {
         let mut inner = self.inner.lock().unwrap();
         match task {
             Some(t) => {
-                inner.per_task[t].clear();
+                if let Some(q) = inner.per_task.get_mut(t) {
+                    q.clear();
+                }
                 inner.all.retain(|l| l.task != t);
             }
             None => {
@@ -118,14 +120,41 @@ impl LogStore {
 
     pub fn len(&self, task: Option<usize>) -> usize {
         let inner = self.inner.lock().unwrap();
-        match task {
-            Some(t) => inner.per_task[t].len(),
-            None => inner.all.len(),
+        inner.queue(task).map_or(0, VecDeque::len)
+    }
+
+    /// Re-keys logs after a reload: `map[old]` is the task's new id, or `None` if it was
+    /// removed (its lines are dropped).
+    pub fn remap(&self, map: &[Option<usize>], tasks: usize) {
+        let mut inner = self.inner.lock().unwrap();
+        let old = std::mem::take(&mut inner.per_task);
+        inner.per_task = (0..tasks).map(|_| VecDeque::new()).collect();
+        for (o, mut q) in old.into_iter().enumerate() {
+            if let Some(Some(n)) = map.get(o) {
+                q.iter_mut().for_each(|l| l.task = *n);
+                inner.per_task[*n] = q;
+            }
         }
+        inner.all.retain_mut(|l| match map.get(l.task) {
+            Some(Some(n)) => {
+                l.task = *n;
+                true
+            }
+            _ => false,
+        });
     }
 
     pub fn is_empty(&self, task: Option<usize>) -> bool {
         self.len(task) == 0
+    }
+}
+
+impl Inner {
+    fn queue(&self, task: Option<usize>) -> Option<&VecDeque<LogLine>> {
+        match task {
+            Some(t) => self.per_task.get(t),
+            None => Some(&self.all),
+        }
     }
 }
 

@@ -51,7 +51,12 @@ async fn rest_and_websocket() {
     let base = std::fs::canonicalize(dir.path()).unwrap();
     let cfg = Config::from_str(YAML, base.join("procgraph.yaml"), base).unwrap();
     let engine = Engine::start(plan::resolve(&cfg, &Selection::default()).unwrap()).unwrap();
-    let url = procgraph::ui::web::serve(engine.clone(), 0).await.unwrap();
+    let source = procgraph::reload::ConfigSource {
+        path: cfg.path.clone(),
+        selection: Selection::default(),
+    };
+    let state = procgraph::ui::web::AppState::run(engine.clone(), source);
+    let url = procgraph::ui::web::serve(state, 0).await.unwrap();
     let addr = url.trim_start_matches("http://").to_string();
     let api = engine.plan().task_by_name("api").unwrap().id;
 
@@ -67,17 +72,19 @@ async fn rest_and_websocket() {
     let hello = next_json(&mut ws).await;
     assert_eq!(hello["type"], "snapshot");
 
-    // Wait for the api to become ready via the event stream.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let ev = next_json(&mut ws).await;
-            if ev["type"] == "task" && ev["id"] == api && ev["status"]["state"] == "ready" {
-                break;
+    // Wait for the api to become ready via the event stream (unless it already was).
+    if hello["statuses"][api]["state"] != "ready" {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = next_json(&mut ws).await;
+                if ev["type"] == "task" && ev["id"] == api && ev["status"]["state"] == "ready" {
+                    break;
+                }
             }
-        }
-    })
-    .await
-    .expect("api never became ready");
+        })
+        .await
+        .expect("api never became ready");
+    }
 
     let (code, body) = http(&addr, "GET", "/api/state").await;
     assert_eq!(code, 200);

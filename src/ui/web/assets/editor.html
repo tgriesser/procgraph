@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>procgraph config</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='8' cy='16' r='5' fill='%237c93ff'/%3E%3Ccircle cx='24' cy='8' r='5' fill='%233fcf7f'/%3E%3Ccircle cx='24' cy='24' r='5' fill='%23f0b429'/%3E%3Cpath d='M12 14 L20 9 M12 18 L20 23' stroke='%238b91a1' stroke-width='2'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/editor.css">
+</head>
+<body class="editor">
+  <header class="top">
+    <div class="brand"><span class="logo" aria-hidden="true"></span>procgraph</div>
+    <div class="run-title">
+      <strong id="file-path" title=""></strong>
+      <span class="chip" id="new-file" hidden>new file</span>
+      <span class="dirty" id="dirty" title="Unsaved changes" hidden></span>
+    </div>
+    <span class="validity" id="validity" data-state="pending">checking…</span>
+    <div class="spacer"></div>
+    <a class="btn ghost" id="dashboard" href="/" hidden>Dashboard</a>
+    <button class="btn" id="revert" disabled>Revert</button>
+    <button class="btn" id="save" disabled title="Save (⌘S)">Save</button>
+    <button class="btn primary" id="apply" hidden disabled title="Save and apply to the running procgraph">Save &amp; apply</button>
+  </header>
+
+  <div class="ed-layout">
+    <aside class="sidebar ed-nav">
+      <div class="side-top">
+        <input id="nav-filter" type="search" placeholder="Filter" autocomplete="off" spellcheck="false">
+      </div>
+      <nav id="nav" aria-label="Config sections"></nav>
+    </aside>
+
+    <main class="content">
+      <div class="tabs">
+        <div class="tablist" role="tablist">
+          <button role="tab" data-view="form" aria-selected="true">Form</button>
+          <button role="tab" data-view="yaml" aria-selected="false">YAML</button>
+        </div>
+        <div class="spacer"></div>
+        <span class="hint" id="view-hint"></span>
+      </div>
+      <section class="pane form-pane" id="form"></section>
+      <section class="pane yaml-pane" id="yaml" hidden>
+        <div class="code">
+          <div class="gutter" id="gutter" aria-hidden="true"></div>
+          <div class="code-body">
+            <div class="marks" id="marks" aria-hidden="true"></div>
+            <textarea id="source" wrap="off" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="YAML source"></textarea>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <aside class="ed-side">
+      <section class="side-block">
+        <h2>Problems <span class="count" id="problem-count"></span></h2>
+        <ul class="problems" id="problems"></ul>
+      </section>
+      <section class="side-block grow">
+        <div class="preview-head">
+          <h2>Graph</h2>
+          <select id="preview-target" aria-label="Target to preview"></select>
+          <select id="preview-profile" aria-label="Profile to preview"></select>
+        </div>
+        <div class="preview" id="preview"><svg id="preview-graph" role="img" aria-label="Dependency graph preview"></svg></div>
+      </section>
+    </aside>
+  </div>
+
+  <div class="toast" id="toast" role="status" hidden></div>
+  <dialog id="dialog">
+    <form method="dialog">
+      <h2 id="dialog-title"></h2>
+      <div id="dialog-body"></div>
+      <menu id="dialog-buttons"></menu>
+    </form>
+  </dialog>
+  <script type="module" src="/editor.js"></script>
+</body>
+</html>

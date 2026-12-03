@@ -5,9 +5,11 @@ pub mod graph;
 pub mod interpolate;
 pub mod logs;
 pub mod plan;
+pub mod reload;
 pub mod ui;
+pub mod validate;
 pub mod watch;
 
 pub use config::Config;
-pub use engine::{Command, Engine, Event, RunStatus, TaskState, TaskStatus};
+pub use engine::{Command, Engine, Event, ReloadSummary, RunStatus, TaskState, TaskStatus};
 pub use plan::{Plan, Selection};

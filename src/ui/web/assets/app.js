@@ -1,4 +1,4 @@
-'use strict';
+import { drawGraph } from '/graph.js';
 
 const $ = (sel) => document.querySelector(sel);
 const MAX_LINES = 5000;
@@ -19,6 +19,8 @@ const state = {
   follow: true,
   filter: '',
   everConnected: false,
+  /** Set while a reloaded plan is being fetched; task ids in events may not match yet. */
+  reloading: false,
 };
 
 // ---------- helpers ----------
@@ -470,79 +472,13 @@ function renderDetails() {
 
 // ---------- graph ----------
 
-const NS = 'http://www.w3.org/2000/svg';
-function svg(tag, attrs = {}, ...children) {
-  const node = document.createElementNS(NS, tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
-    else node.setAttribute(k, v);
-  }
-  for (const c of children) node.append(c);
-  return node;
-}
-
-function layoutGraph() {
-  const { plan } = state;
-  const pos = new Map();
-  const order = plan.layers.map((l) => l.slice());
-  // One barycenter pass to reduce edge crossings.
-  for (let n = 1; n < order.length; n++) {
-    const prevIndex = new Map(order[n - 1].map((id, i) => [id, i]));
-    const score = (id) => {
-      const ds = plan.tasks[id].deps.filter((d) => prevIndex.has(d));
-      return ds.length ? ds.reduce((a, d) => a + prevIndex.get(d), 0) / ds.length : Infinity;
-    };
-    order[n].sort((a, b) => score(a) - score(b));
-  }
-  const longest = Math.max(...plan.tasks.map((t) => t.name.length), 8);
-  const w = Math.min(260, longest * 7.4 + 44);
-  const h = 44;
-  const gapX = 70;
-  const gapY = 14;
-  const top = 34;
-  order.forEach((layer, n) => {
-    layer.forEach((id, i) => pos.set(id, { x: 8 + n * (w + gapX), y: top + i * (h + gapY) }));
-  });
-  const width = 16 + order.length * (w + gapX) - gapX;
-  const height = top + Math.max(...order.map((l) => l.length)) * (h + gapY);
-  return { pos, w, h, gapX, width, height, order };
-}
-
 function renderGraph() {
-  const g = $('#graph');
-  g.textContent = '';
-  const { plan } = state;
-  const L = layoutGraph();
-  g.setAttribute('width', L.width);
-  g.setAttribute('height', L.height);
-  g.setAttribute('viewBox', `0 0 ${L.width} ${L.height}`);
-  L.order.forEach((_, n) => {
-    g.append(svg('text', { class: 'layer', x: 8 + n * (L.w + L.gapX), y: 16 }, `Layer ${n}`));
+  drawGraph($('#graph'), state.plan, {
+    state: (id) => state.statuses[id].state,
+    label,
+    selected: state.selected,
+    onSelect: select,
   });
-  const sel = state.selected;
-  for (const t of plan.tasks) {
-    const b = L.pos.get(t.id);
-    for (const d of t.deps) {
-      const a = L.pos.get(d);
-      const x1 = a.x + L.w, y1 = a.y + L.h / 2, x2 = b.x, y2 = b.y + L.h / 2;
-      const dx = Math.max(24, (x2 - x1) / 2);
-      const hot = sel === t.id || sel === d;
-      g.append(svg('path', { class: `edge${hot ? ' hot' : ''}`, d: `M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}` }));
-    }
-  }
-  for (const t of plan.tasks) {
-    const p = L.pos.get(t.id);
-    const st = state.statuses[t.id];
-    const node = svg(
-      'g',
-      { class: `node${sel === t.id ? ' sel' : ''}`, transform: `translate(${p.x},${p.y})`, 'data-id': t.id, onclick: () => select(t.id) },
-      svg('rect', { class: 'box', width: L.w, height: L.h, rx: 8 }),
-      svg('rect', { class: `bar st-${st.state}`, x: 0, y: 0, width: 4, height: L.h, rx: 2 }),
-      svg('text', { x: 14, y: 19 }, t.name),
-      svg('text', { class: 'sub', x: 14, y: 34 }, `${label(st.state)}${t.kind === 'service' ? ' · service' : ''}${t.watch ? ' · watch' : ''}`),
-    );
-    g.append(node);
-  }
 }
 
 // ---------- selection & tabs ----------
@@ -588,6 +524,7 @@ function connect() {
 }
 
 function onEvent(ev) {
+  if (state.reloading && ev.type !== 'run') return;
   switch (ev.type) {
     case 'snapshot':
       state.statuses = ev.statuses;
@@ -615,7 +552,45 @@ function onEvent(ev) {
       renderBanner();
       renderHead();
       break;
+    case 'plan':
+      reloadPlan(ev.summary).catch(console.error);
+      break;
   }
+}
+
+/** The config was reloaded: fetch the new plan and keep the same task selected (by name). */
+async function reloadPlan(summary) {
+  state.reloading = true;
+  const name = state.selected === 'all' ? null : state.plan.tasks[state.selected]?.name;
+  try {
+    const data = await api('/api/state');
+    state.plan = data.plan;
+    state.statuses = data.statuses;
+    state.run = data.run;
+  } finally {
+    state.reloading = false;
+  }
+  const t = name && state.plan.tasks.find((x) => x.name === name);
+  state.selected = t ? t.id : 'all';
+  renderHeader();
+  renderTasks();
+  renderHead();
+  renderBanner();
+  if (state.tab === 'details') renderDetails();
+  if (state.tab === 'graph') renderGraph();
+  state.lines = [];
+  $('#log').textContent = '';
+  await loadLogs();
+  toast(`Config reloaded · ${summary.added.length} added, ${summary.removed.length} removed, ${summary.changed.length} changed`);
+}
+
+let toastTimer;
+function toast(text) {
+  const t = $('#toast');
+  t.textContent = text;
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, 4000);
 }
 
 function tick() {

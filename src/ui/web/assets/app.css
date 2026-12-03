@@ -115,6 +115,12 @@ button, input { font: inherit; color: inherit; }
 .btn:hover { background: var(--panel-2); }
 .btn:disabled { opacity: 0.45; cursor: default; }
 .btn.danger { color: var(--fail); }
+a.btn { text-decoration: none; color: inherit; }
+.toast {
+  position: fixed; right: 16px; bottom: 16px; z-index: 20;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+  padding: 9px 14px; box-shadow: 0 6px 24px rgb(0 0 0 / 0.18);
+}
 .btn.ghost { border-color: transparent; background: transparent; color: var(--muted); }
 .btn.ghost:hover { color: var(--text); background: var(--panel-2); }
 .btn:focus-visible, .row:focus-visible, input:focus-visible, [role="tab"]:focus-visible {
@@ -245,22 +251,24 @@ button, input { font: inherit; color: inherit; }
 
 /* Graph */
 .graph { padding: 16px; }
-#graph { display: block; }
-#graph .edge { fill: none; stroke: var(--border); stroke-width: 1.6; }
-#graph .edge.hot { stroke: var(--accent); stroke-width: 2; }
-#graph .node { cursor: pointer; }
-#graph .node rect.box { fill: var(--panel); stroke: var(--border); stroke-width: 1.2; }
-#graph .node:hover rect.box { stroke: var(--muted); }
-#graph .node.sel rect.box { stroke: var(--accent); stroke-width: 2; }
-#graph .node text { fill: var(--text); font: 12px var(--mono); }
-#graph .node text.sub { fill: var(--muted); font: 10.5px var(--sans); }
-#graph .bar { fill: var(--idle); }
-#graph .bar.st-ready, #graph .bar.st-succeeded { fill: var(--ok); }
-#graph .bar.st-running { fill: var(--run); }
-#graph .bar.st-failed, #graph .bar.st-blocked { fill: var(--fail); }
-#graph .bar.st-restarting { fill: var(--restart); }
-#graph .bar.st-stopped, #graph .bar.st-stopping { fill: var(--stop); }
-#graph .layer { fill: var(--faint); font: 10.5px var(--sans); text-transform: uppercase; letter-spacing: 0.06em; }
+svg.dag { display: block; }
+svg.dag .edge { fill: none; stroke: var(--border); stroke-width: 1.6; }
+svg.dag .edge.hot { stroke: var(--accent); stroke-width: 2; }
+svg.dag .node { cursor: pointer; }
+svg.dag .node rect.box { fill: var(--panel); stroke: var(--border); stroke-width: 1.2; }
+svg.dag .node:hover rect.box { stroke: var(--muted); }
+svg.dag .node.sel rect.box { stroke: var(--accent); stroke-width: 2; }
+svg.dag .node text { fill: var(--text); font: 12px var(--mono); }
+svg.dag .node text.sub { fill: var(--muted); font: 10.5px var(--sans); }
+svg.dag .bar { fill: var(--idle); }
+svg.dag .bar.st-ready, svg.dag .bar.st-succeeded { fill: var(--ok); }
+svg.dag .bar.st-running { fill: var(--run); }
+svg.dag .bar.st-failed, svg.dag .bar.st-blocked { fill: var(--fail); }
+svg.dag .bar.st-restarting { fill: var(--restart); }
+svg.dag .bar.st-stopped, svg.dag .bar.st-stopping { fill: var(--stop); }
+svg.dag .bar.st-service { fill: var(--accent); }
+svg.dag .bar.st-oneshot { fill: var(--faint); }
+svg.dag .layer { fill: var(--faint); font: 10.5px var(--sans); text-transform: uppercase; letter-spacing: 0.06em; }
 
 @media (max-width: 760px) {
   body { overflow: auto; }

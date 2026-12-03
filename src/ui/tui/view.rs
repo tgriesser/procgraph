@@ -293,6 +293,9 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         ])
     } else if app.quitting {
         Line::from(" stopping processes… press q again to force").yellow()
+    } else if let Some((msg, error)) = app.current_flash() {
+        let line = Line::from(format!(" {msg}"));
+        if error { line.red() } else { line.green() }
     } else {
         let keys = [
             ("↑↓", "select"),
@@ -303,6 +306,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("s", "stop/start"),
             ("i", "info"),
             ("d", "graph"),
+            ("w", "web"),
             ("?", "help"),
             ("q", "quit"),
         ];
@@ -344,6 +348,8 @@ fn draw_help(frame: &mut Frame) {
         ("c", "clear the visible logs"),
         ("i  enter", "task details: command, env, deps, watch"),
         ("d", "dependency graph"),
+        ("w", "open the web dashboard (starts it if needed)"),
+        ("^r", "reload the config file and apply changes"),
         ("q  ^c", "quit (stops all processes; twice forces)"),
     ];
     let inner = popup(frame, "keys", 60, 60);

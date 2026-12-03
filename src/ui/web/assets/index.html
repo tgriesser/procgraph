@@ -14,6 +14,7 @@
     <div class="spacer"></div>
     <div class="banner" id="banner" hidden></div>
     <span class="conn" id="conn" data-state="connecting">connecting</span>
+    <a class="btn" href="/edit" title="Edit procgraph.yaml; changes can be applied to this run">Edit config</a>
     <button class="btn danger" id="stop-all" title="Stop every process and exit procgraph">Stop all</button>
   </header>
 
@@ -62,6 +63,7 @@
       <section class="pane graph" id="tab-graph" hidden><svg id="graph" role="img" aria-label="Task dependency graph"></svg></section>
     </main>
   </div>
-  <script src="/app.js"></script>
+  <div class="toast" id="toast" role="status" hidden></div>
+  <script type="module" src="/app.js"></script>
 </body>
 </html>
