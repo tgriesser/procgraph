@@ -448,7 +448,7 @@ function renderDetails() {
       ['Working dir', code(t.cwd)],
       ['Depends on', taskLinks(t.deps)],
       ['Needed by', taskLinks(t.dependents)],
-      ['Ready when', t.ready_on ? code(`/${t.ready_on}/`) : t.kind === 'service' ? 'as soon as it starts' : 'it exits 0'],
+      ['Ready when', readyWhen(t)],
       ['Fails when', t.fail_on ? code(`/${t.fail_on}/`) : null],
       ['Ready timeout', t.ready_timeout ? fmtDur(t.ready_timeout) : null],
       ['Watch', t.watch ? `${t.watch.paths.join(', ')} (debounce ${fmtDur(t.watch.debounce)})` : null],
@@ -461,13 +461,25 @@ function renderDetails() {
       ['Exit code', st.exit_code !== null ? String(st.exit_code) : null],
     ]),
   );
-  pane.append(el('h2', {}, 'Command'), el('pre', {}, t.cmd.trimEnd()));
+  pane.append(el('h2', {}, 'Command'), el('pre', {}, t.cmd.trim() ? t.cmd.trimEnd() : '(none; only waits for its ready_when check)'));
   const env = Object.entries(t.env);
   if (env.length) {
     const table = el('table');
     for (const [k, v] of env) table.append(el('tr', {}, el('td', {}, k), el('td', {}, v)));
     pane.append(el('h2', {}, 'Environment (from config)'), table);
   }
+}
+
+function readyWhen(t) {
+  const parts = [];
+  if (t.ready_on) parts.push(code(`/${t.ready_on}/`));
+  if (t.ready_when) {
+    const [kind, value] = Object.entries(t.ready_when.check)[0];
+    if (parts.length) parts.push(' and ');
+    parts.push(code(kind === 'http' ? value : `${kind} ${value}`), ' passes');
+  }
+  if (parts.length) return el('span', {}, ...parts);
+  return t.kind === 'service' ? 'as soon as it starts' : 'it exits 0';
 }
 
 // ---------- graph ----------

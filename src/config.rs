@@ -131,7 +131,8 @@ impl RawTarget {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawTask {
-    pub cmd: String,
+    /// Optional only for wait-only tasks that just have `ready_when`.
+    pub cmd: Option<String>,
     pub description: Option<String>,
     /// Name template for matrix instances, e.g. `build:${pkg}`.
     pub name: Option<String>,
@@ -145,6 +146,7 @@ pub struct RawTask {
     #[serde(default)]
     pub depends_on: OneOrMany<String>,
     pub ready_on: Option<String>,
+    pub ready_when: Option<RawProbe>,
     pub fail_on: Option<String>,
     pub ready_timeout: Option<DurationSpec>,
     #[serde(default)]
@@ -200,6 +202,22 @@ pub struct RawWhen {
     pub file_exists: OneOrMany<String>,
     #[serde(default)]
     pub profile: OneOrMany<String>,
+}
+
+/// A readiness check that procgraph polls, for things that don't announce readiness in their
+/// output (a database port, a health endpoint).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawProbe {
+    /// `host:port`, or just `port` for 127.0.0.1.
+    #[serde(default, deserialize_with = "port_or_string")]
+    pub tcp: Option<String>,
+    /// An `http://` URL that must answer with a 2xx or 3xx status.
+    pub http: Option<String>,
+    /// A shell command that must exit 0.
+    pub cmd: Option<String>,
+    /// Time between attempts (default 500ms).
+    pub interval: Option<DurationSpec>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -329,6 +347,18 @@ fn env_map<'de, D: Deserializer<'de>>(d: D) -> Result<IndexMap<String, String>, 
             Ok((k, s))
         })
         .collect()
+}
+
+/// Lets `tcp: 3306` be written as a number.
+fn port_or_string<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Option::<yaml_serde::Value>::deserialize(d)? {
+        None | Some(yaml_serde::Value::Null) => Ok(None),
+        Some(yaml_serde::Value::String(s)) => Ok(Some(s)),
+        Some(yaml_serde::Value::Number(n)) => Ok(Some(n.to_string())),
+        Some(_) => Err(serde::de::Error::custom(
+            "ready_when.tcp must be a port or host:port",
+        )),
+    }
 }
 
 #[cfg(test)]

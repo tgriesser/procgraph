@@ -601,6 +601,8 @@ function widget(def, ctx, id) {
       return whenEditor(ctx);
     case 'retry':
       return retryEditor(ctx);
+    case 'probe':
+      return probeEditor(ctx);
     case 'matrix':
       return matrixEditor(ctx);
   }
@@ -808,6 +810,46 @@ function whenEditor(ctx) {
         }),
       );
     }),
+  );
+}
+
+const PROBES = [
+  ['tcp', 'TCP port is open', '3306'],
+  ['http', 'HTTP URL answers 2xx/3xx', 'http://localhost:3000/health'],
+  ['cmd', 'Command exits 0', 'pg_isready'],
+];
+
+function probeEditor(ctx) {
+  const cur = ctx.data?.ready_when ?? {};
+  const kind = PROBES.find(([k]) => cur[k] != null)?.[0] ?? '';
+  const picker = selectValue(
+    el(
+      'select',
+      {
+        onchange: (e) => {
+          const k = e.target.value;
+          const example = PROBES.find(([p]) => p === k)?.[2];
+          apply(() => ctx.put(['ready_when'], k ? { [k]: example } : undefined), { form: true });
+        },
+      },
+      el('option', { value: '' }, 'none'),
+      ...PROBES.map(([k, label]) => el('option', { value: k }, label)),
+    ),
+    kind,
+  );
+  if (!kind) return picker;
+  return el(
+    'div',
+    { class: 'group' },
+    picker,
+    el('input', {
+      class: 'input mono',
+      value: String(cur[kind]),
+      spellcheck: 'false',
+      'aria-label': 'Check',
+      oninput: (e) => apply(() => ctx.put(['ready_when', kind], e.target.value)),
+    }),
+    sub('Every', durationInput(null, cur.interval, '500ms', (d) => apply(() => ctx.put(['ready_when', 'interval'], d)))),
   );
 }
 

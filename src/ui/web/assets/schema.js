@@ -13,10 +13,16 @@ export const TASK_FIELDS = [
     help: '`oneshot` runs to completion and is satisfied when it exits 0. `service` is long-lived.',
     rerender: true,
   },
-  { key: 'cmd', label: 'Command', type: 'code', required: true, help: 'Shell command, run with `settings.shell` in its own process group. Only matrix variables like `${pkg}` are substituted; everything else is left to the shell.' },
+  { key: 'cmd', label: 'Command', type: 'code', required: true, help: 'Required unless the task only waits for a `ready_when` check. Shell command, run with `settings.shell` in its own process group. Only matrix variables like `${pkg}` are substituted; everything else is left to the shell.' },
   { key: 'depends_on', label: 'Depends on', type: 'refs', refs: 'tasks', oneOrMany: true, help: 'Tasks, matrix groups (every instance) or matrix instances that must be satisfied first.' },
   { key: 'ready_on', label: 'Ready when output matches', type: 'text', mono: true, placeholder: 'listening on', help: 'Regex matched against each output line (ANSI stripped). Without it, a service is ready as soon as it starts.' },
-  { key: 'ready_timeout', label: 'Ready timeout', type: 'duration', help: 'Fail if `ready_on` hasn’t matched in this long.', show: (d) => d?.ready_on },
+  {
+    key: 'ready_when',
+    label: 'Ready when check passes',
+    type: 'probe',
+    help: 'Polled until it passes: a TCP port accepting connections, an http:// URL answering 2xx/3xx, or a command exiting 0. Services also need `ready_on` if set; oneshots must also exit 0. A task with only this and no command just waits.',
+  },
+  { key: 'ready_timeout', label: 'Ready timeout', type: 'duration', help: 'Fail if the task isn’t ready (or its check hasn’t passed) in this long.', show: (d) => d?.ready_on || d?.ready_when },
   { key: 'fail_on', label: 'Fail when output matches', type: 'text', mono: true, help: 'Regex. A matching line fails the task and stops it.' },
   {
     key: 'restart',

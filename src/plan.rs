@@ -14,6 +14,7 @@ use std::time::Duration;
 
 const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(300);
+const DEFAULT_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 pub const DEFAULT_PORT: u16 = 4545;
 
 #[derive(Debug, Clone, Serialize)]
@@ -58,6 +59,8 @@ pub struct TaskSpec {
     pub ready_re: Option<Regex>,
     #[serde(skip)]
     pub fail_re: Option<Regex>,
+    /// Polled readiness check; see [`crate::config::RawProbe`].
+    pub ready_when: Option<ProbeSpec>,
     #[serde(serialize_with = "opt_ms")]
     pub ready_timeout: Option<Duration>,
     pub restart: RestartPolicy,
@@ -79,6 +82,31 @@ pub struct WatchSpec {
     pub ignore: Vec<String>,
     #[serde(serialize_with = "ms")]
     pub debounce: Duration,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Probe {
+    Tcp(String),
+    Http(String),
+    Cmd(String),
+}
+
+impl std::fmt::Display for Probe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Probe::Tcp(a) => write!(f, "tcp {a}"),
+            Probe::Http(u) => write!(f, "{u}"),
+            Probe::Cmd(c) => write!(f, "`{}`", c.trim()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbeSpec {
+    pub check: Probe,
+    #[serde(serialize_with = "ms")]
+    pub interval: Duration,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -523,7 +551,45 @@ fn resolve_task(
         &cfg.base_dir
             .join(interp(raw.cwd.as_deref().unwrap_or("."))?),
     );
-    let cmd = interpolate(&raw.cmd, &|k| inst.matrix.get(k).cloned(), Unknown::Keep)?;
+    let matrix_only = |s: &str| interpolate(s, &|k| inst.matrix.get(k).cloned(), Unknown::Keep);
+    let cmd = matrix_only(raw.cmd.as_deref().unwrap_or(""))?;
+    let ready_when = raw
+        .ready_when
+        .as_ref()
+        .map(|p| -> Result<ProbeSpec> {
+            let check = match (&p.tcp, &p.http, &p.cmd) {
+                (Some(addr), None, None) => {
+                    let addr = interp(addr)?;
+                    Probe::Tcp(if addr.contains(':') {
+                        addr
+                    } else {
+                        format!("127.0.0.1:{addr}")
+                    })
+                }
+                (None, Some(url), None) => {
+                    let url = interp(url)?;
+                    if !url.starts_with("http://") {
+                        bail!("ready_when.http must be an http:// URL, got {url:?}");
+                    }
+                    Probe::Http(url)
+                }
+                (None, None, Some(c)) => Probe::Cmd(matrix_only(c)?),
+                _ => bail!("ready_when needs exactly one of `tcp`, `http` or `cmd`"),
+            };
+            Ok(ProbeSpec {
+                check,
+                interval: p.interval.map(|d| d.0).unwrap_or(DEFAULT_PROBE_INTERVAL),
+            })
+        })
+        .transpose()?;
+    if cmd.trim().is_empty() {
+        if ready_when.is_none() {
+            bail!("needs a `cmd` (or a `ready_when` check, for a task that only waits)");
+        }
+        if raw.kind == Kind::Service {
+            bail!("a service needs a `cmd`");
+        }
+    }
     let regex = |what: &str, s: &Option<String>| -> Result<Option<Regex>> {
         s.as_deref()
             .map(|p| Regex::new(p).with_context(|| format!("invalid {what} regex {p:?}")))
@@ -582,6 +648,7 @@ fn resolve_task(
         fail_re: regex("fail_on", &raw.fail_on)?,
         ready_on: raw.ready_on.clone(),
         fail_on: raw.fail_on.clone(),
+        ready_when,
         ready_timeout: raw.ready_timeout.map(|d| d.0),
         restart: raw.restart,
         watch,
