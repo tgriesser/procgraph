@@ -411,6 +411,9 @@ fn draw_info(frame: &mut Frame, app: &App, snap: &Snapshot) {
     if let Some(r) = &t.ready_on {
         lines.push(kv("ready on", format!("/{r}/")));
     }
+    if let Some(p) = &t.ready_when {
+        lines.push(kv("ready when", format!("{} passes", p.check)));
+    }
     if let Some(r) = &t.fail_on {
         lines.push(kv("fail on", format!("/{r}/")));
     }
@@ -432,6 +435,9 @@ fn draw_info(frame: &mut Frame, app: &App, snap: &Snapshot) {
     ));
     lines.push(Line::from(""));
     lines.push(Line::from(" command").bold());
+    if t.cmd.trim().is_empty() {
+        lines.push(Line::from("   (none; only waits for its ready_when check)").dark_gray());
+    }
     for l in t.cmd.trim_end().lines() {
         lines.push(Line::from(format!("   {l}")).cyan());
     }

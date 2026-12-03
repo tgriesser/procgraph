@@ -23,6 +23,18 @@ impl Drop for WatchHandle {
     }
 }
 
+/// A debounced batch of changes for one task.
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub task: usize,
+    /// The most recently changed path in the batch.
+    pub path: PathBuf,
+    /// When the newest change in the batch happened (ms since the epoch): the files'
+    /// mtime/ctime, or for a path that's gone, when the event arrived (the deletion happened no
+    /// later than that).
+    pub changed_at: u64,
+}
+
 struct Entry {
     task: usize,
     include: GlobSet,
@@ -32,10 +44,7 @@ struct Entry {
 
 /// Starts watching for every task with a `watch` section. Sends `(task, changed path)` once
 /// the task's debounce window has passed without further matching events.
-pub fn start(
-    plan: &Plan,
-    out: mpsc::UnboundedSender<(usize, PathBuf)>,
-) -> Result<Option<WatchHandle>> {
+pub fn start(plan: &Plan, out: mpsc::UnboundedSender<Hit>) -> Result<Option<WatchHandle>> {
     let mut entries = Vec::new();
     let mut roots = BTreeSet::new();
     for task in &plan.tasks {
@@ -83,7 +92,7 @@ pub fn start(
 
     let w = watcher.clone();
     let task = tokio::spawn(async move {
-        let mut due: HashMap<usize, (Instant, PathBuf)> = HashMap::new();
+        let mut due: HashMap<usize, (Instant, Hit)> = HashMap::new();
         let mut retry = tokio::time::interval(Duration::from_secs(1));
         loop {
             let next = due.values().map(|(t, _)| *t).min();
@@ -94,18 +103,31 @@ pub fn start(
                         continue;
                     }
                     for path in &ev.paths {
+                        let mut stamp = None;
                         for e in &entries {
                             if e.include.is_match(path) && !e.ignore.is_match(path) {
-                                due.insert(e.task, (Instant::now() + e.debounce, path.clone()));
+                                let changed_at = *stamp.get_or_insert_with(|| changed_at(path));
+                                let at = Instant::now() + e.debounce;
+                                due.entry(e.task)
+                                    .and_modify(|(t, hit)| {
+                                        *t = at;
+                                        if changed_at >= hit.changed_at {
+                                            hit.path = path.clone();
+                                        }
+                                        hit.changed_at = hit.changed_at.max(changed_at);
+                                    })
+                                    .or_insert_with(|| {
+                                        (at, Hit { task: e.task, path: path.clone(), changed_at })
+                                    });
                             }
                         }
                     }
                 }
                 _ = sleep_until(next.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600))), if next.is_some() => {
                     let now = Instant::now();
-                    due.retain(|&task, (at, path)| {
+                    due.retain(|_, (at, hit)| {
                         if *at <= now {
-                            let _ = out.send((task, path.clone()));
+                            let _ = out.send(hit.clone());
                             false
                         } else {
                             true
@@ -120,6 +142,21 @@ pub fn start(
         _watcher: watcher,
         task,
     }))
+}
+
+/// When `path` last changed: the later of its mtime and ctime. ctime can't be set back by tools
+/// that preserve timestamps (`cp -p`, `rsync -a`), so copies of old files still count as new.
+fn changed_at(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => {
+            let ms = |secs: i64, nanos: i64| {
+                (secs.max(0) as u64) * 1000 + (nanos.max(0) as u64) / 1_000_000
+            };
+            ms(m.mtime(), m.mtime_nsec()).max(ms(m.ctime(), m.ctime_nsec()))
+        }
+        Err(_) => crate::logs::now_ms(),
+    }
 }
 
 /// Roots that don't exist yet (e.g. a build output directory) are retried until they do.

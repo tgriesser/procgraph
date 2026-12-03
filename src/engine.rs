@@ -11,7 +11,6 @@ use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -308,6 +307,19 @@ enum Internal {
     Respawn {
         token: u64,
     },
+    /// The task's `ready_when` check passed.
+    ProbeOk {
+        token: u64,
+    },
+}
+
+/// Aborts a running `ready_when` poller when dropped.
+struct ProbeGuard(tokio::task::AbortHandle);
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 struct Rt {
@@ -322,6 +334,11 @@ struct Rt {
     attempts_left: u32,
     /// Waiting for this `retry.before` task to succeed before running again.
     retry_after: Option<usize>,
+    probe: Option<ProbeGuard>,
+    /// `ready_on` matched (or there is none).
+    out_ready: bool,
+    /// `ready_when` passed (or there is none).
+    probe_ok: bool,
 }
 
 impl Rt {
@@ -351,6 +368,9 @@ impl Rt {
             backoff: BACKOFF_INITIAL,
             attempts_left: spec.retry.as_ref().map_or(0, |r| r.attempts),
             retry_after: None,
+            probe: None,
+            out_ready: false,
+            probe_ok: false,
         }
     }
 
@@ -381,7 +401,7 @@ enum Wake {
     Cmd(Option<Command>),
     Ctl(Control),
     Internal(Internal),
-    Watch(usize, PathBuf),
+    Watch(watch::Hit),
 }
 
 impl Supervisor {
@@ -390,7 +410,7 @@ impl Supervisor {
         mut cmd_rx: mpsc::UnboundedReceiver<Command>,
         mut ctl_rx: mpsc::UnboundedReceiver<Control>,
         mut int_rx: mpsc::UnboundedReceiver<Internal>,
-        mut watch_rx: mpsc::UnboundedReceiver<(usize, PathBuf)>,
+        mut watch_rx: mpsc::UnboundedReceiver<watch::Hit>,
         mut watcher: Option<watch::WatchHandle>,
         stopped_tx: tokio_watch::Sender<bool>,
     ) {
@@ -408,7 +428,7 @@ impl Supervisor {
                 cmd = cmd_rx.recv(), if cmd_open => Wake::Cmd(cmd),
                 Some(ctl) = ctl_rx.recv() => Wake::Ctl(ctl),
                 Some(ev) = int_rx.recv() => Wake::Internal(ev),
-                Some((task, path)) = watch_rx.recv() => Wake::Watch(task, path),
+                Some(hit) = watch_rx.recv() => Wake::Watch(hit),
             };
             match wake {
                 Wake::Cmd(Some(cmd)) => self.on_command(cmd),
@@ -433,7 +453,7 @@ impl Supervisor {
                     let _ = reply.send(result);
                 }
                 Wake::Internal(ev) => self.on_internal(ev),
-                Wake::Watch(task, path) => self.on_watch(task, path),
+                Wake::Watch(hit) => self.on_watch(hit),
             }
             self.schedule();
             self.publish();
@@ -478,8 +498,12 @@ impl Supervisor {
                     self.begin_stop(i, After::Stopped);
                 } else if matches!(
                     rt.status.state,
-                    TaskState::Waiting | TaskState::Blocked | TaskState::Restarting
+                    TaskState::Waiting
+                        | TaskState::Blocked
+                        | TaskState::Restarting
+                        | TaskState::Running
                 ) {
+                    rt.probe = None;
                     rt.set(TaskState::Stopped, None);
                 }
             }
@@ -511,10 +535,14 @@ impl Supervisor {
                 self.shutdown_pgids.extend(self.orphans.values().copied());
                 for rt in &mut self.rt {
                     rt.retry_after = None;
-                    if matches!(
+                    rt.probe = None;
+                    let idle = matches!(
                         rt.status.state,
                         TaskState::Waiting | TaskState::Blocked | TaskState::Restarting
-                    ) {
+                    );
+                    // Still polling `ready_when` with no process left to stop.
+                    let probing = rt.status.state == TaskState::Running && rt.pgid.is_none();
+                    if idle || probing {
                         rt.set(TaskState::Stopped, None);
                     }
                 }
@@ -551,7 +579,10 @@ impl Supervisor {
         rt.attempts_left = attempts;
         rt.backoff = BACKOFF_INITIAL;
         rt.retry_after = None;
-        if rt.status.state.settled() || rt.status.state == TaskState::Restarting {
+        if rt.status.state.settled()
+            || matches!(rt.status.state, TaskState::Restarting | TaskState::Running)
+        {
+            rt.probe = None;
             rt.set(TaskState::Waiting, None);
         }
     }
@@ -593,9 +624,19 @@ impl Supervisor {
         }
     }
 
-    fn on_watch(&mut self, i: usize, path: PathBuf) {
+    fn on_watch(&mut self, hit: watch::Hit) {
+        let (i, path) = (hit.task, hit.path);
         let rt = &self.rt[i];
         if self.shutting_down || !rt.wanted || rt.user_stopped {
+            return;
+        }
+        // Every file in the batch is older than the current run, which already saw it. This
+        // happens when the OS reports writes from just before the task (or watch) started.
+        if rt
+            .status
+            .started_at
+            .is_some_and(|started| hit.changed_at < started)
+        {
             return;
         }
         let shown = path
@@ -653,7 +694,8 @@ impl Supervisor {
                 } else if state == TaskState::Running
                     && spec.ready_re.as_ref().is_some_and(|re| re.is_match(&plain))
                 {
-                    self.mark_ready(task);
+                    self.rt[task].out_ready = true;
+                    self.maybe_ready(task);
                 }
             }
             Internal::Exit {
@@ -690,6 +732,35 @@ impl Supervisor {
                     self.begin_stop(task, After::Failed(msg));
                 }
             }
+            Internal::ProbeOk { token } => {
+                let Some(task) = self.task_of_token(token) else {
+                    return;
+                };
+                let rt = &mut self.rt[task];
+                if rt.status.state != TaskState::Running || rt.after.is_some() {
+                    return;
+                }
+                rt.probe = None;
+                rt.probe_ok = true;
+                let spec = &self.plan.tasks[task];
+                let check = spec.ready_when.as_ref().unwrap().check.to_string();
+                let waiting_after_exit = rt.pgid.is_none();
+                let kind = spec.kind;
+                self.sys(task, format!("{check} is up"));
+                if kind == Kind::Service {
+                    self.maybe_ready(task);
+                } else if waiting_after_exit {
+                    let now = now_ms();
+                    let rt = &mut self.rt[task];
+                    let took = now.saturating_sub(rt.status.started_at.unwrap_or(now));
+                    rt.status.ended_at = Some(now);
+                    rt.set(TaskState::Succeeded, None);
+                    self.sys(
+                        task,
+                        format!("✓ done in {}", fmt_dur(Duration::from_millis(took))),
+                    );
+                }
+            }
             Internal::Respawn { token } => {
                 if let Some(task) = self.task_of_token(token) {
                     let rt = &mut self.rt[task];
@@ -708,6 +779,7 @@ impl Supervisor {
         let spec = self.plan.tasks[i].clone();
         let now = now_ms();
         let rt = &mut self.rt[i];
+        let probe = rt.probe.take();
         rt.pgid = None;
         rt.status.pid = None;
         rt.status.exit_code = code;
@@ -742,6 +814,12 @@ impl Supervisor {
 
         let ok = code == Some(0);
         match spec.kind {
+            Kind::Oneshot if ok && !rt.probe_ok && probe.is_some() => {
+                let check = spec.ready_when.as_ref().unwrap().check.to_string();
+                rt.probe = probe;
+                rt.set(TaskState::Running, Some(format!("waiting for {check}")));
+                self.sys(i, format!("exited with code 0; waiting for {check}"));
+            }
             Kind::Oneshot if ok => {
                 rt.set(TaskState::Succeeded, None);
                 self.sys(i, format!("✓ done in {}", fmt_dur(uptime)));
@@ -805,6 +883,31 @@ impl Supervisor {
         }
     }
 
+    /// A service is ready once both its `ready_on` and `ready_when` conditions hold.
+    fn maybe_ready(&mut self, i: usize) {
+        let rt = &self.rt[i];
+        if rt.status.state == TaskState::Running && rt.out_ready && rt.probe_ok {
+            self.mark_ready(i);
+        }
+    }
+
+    fn start_probe(&self, i: usize, token: u64) -> Option<ProbeGuard> {
+        let spec = &self.plan.tasks[i];
+        let probe = spec.ready_when.clone()?;
+        let (tx, shell) = (self.tx.clone(), self.plan.settings.shell.clone());
+        let (cwd, env) = (spec.cwd.clone(), spec.env.clone());
+        let handle = tokio::spawn(async move {
+            loop {
+                if crate::probe::check(&probe.check, &shell, &cwd, &env).await {
+                    let _ = tx.send(Internal::ProbeOk { token });
+                    return;
+                }
+                tokio::time::sleep(probe.interval).await;
+            }
+        });
+        Some(ProbeGuard(handle.abort_handle()))
+    }
+
     fn mark_ready(&mut self, i: usize) {
         let now = now_ms();
         let rt = &mut self.rt[i];
@@ -817,6 +920,7 @@ impl Supervisor {
     fn begin_stop(&mut self, i: usize, after: After) {
         let rt = &mut self.rt[i];
         let Some(pg) = rt.pgid else {
+            rt.probe = None;
             match after {
                 After::Stopped => rt.set(TaskState::Stopped, None),
                 After::Requeue => rt.set(TaskState::Waiting, None),
@@ -943,8 +1047,27 @@ impl Supervisor {
         let settings = &plan.settings;
         self.next_token += 1;
         let run = self.next_token;
+        let probe = self.start_probe(i, run);
         let rt = &mut self.rt[i];
         rt.run = run;
+        rt.probe = probe;
+        rt.probe_ok = spec.ready_when.is_none();
+        rt.out_ready = spec.ready_re.is_none();
+
+        if spec.cmd.trim().is_empty() {
+            // A wait-only task: nothing to run, just the `ready_when` check.
+            let check = spec.ready_when.as_ref().unwrap().check.to_string();
+            rt.status.runs += 1;
+            rt.status.started_at = Some(now_ms());
+            rt.status.ended_at = None;
+            rt.status.exit_code = None;
+            rt.set(TaskState::Running, Some(format!("waiting for {check}")));
+            self.sys(i, format!("waiting for {check}"));
+            if let Some(t) = spec.ready_timeout {
+                self.timer(t, Internal::ReadyTimeout { token: run });
+            }
+            return;
+        }
 
         let mut cmd = tokio::process::Command::new(&settings.shell[0]);
         cmd.args(&settings.shell[1..])
@@ -1041,11 +1164,11 @@ impl Supervisor {
             n => format!(" … (+{n} lines)"),
         };
         self.sys(i, format!("$ {first}{more}{cwd_note}"));
-        if spec.kind == Kind::Service && spec.ready_re.is_none() {
-            self.mark_ready(i);
+        if spec.kind == Kind::Service {
+            self.maybe_ready(i);
         }
         if let Some(t) = spec.ready_timeout
-            && spec.ready_re.is_some()
+            && (spec.ready_re.is_some() || spec.ready_when.is_some())
         {
             self.timer(t, Internal::ReadyTimeout { token: run });
         }
@@ -1205,7 +1328,10 @@ impl Supervisor {
                 rt.wanted = fresh.wanted;
                 rt.set(fresh.status.state, None);
             }
-            TaskState::Restarting => rt.set(TaskState::Waiting, None),
+            TaskState::Restarting | TaskState::Running => {
+                rt.probe = None;
+                rt.set(TaskState::Waiting, None);
+            }
             s if s.settled() && rt.wanted => rt.set(TaskState::Waiting, None),
             _ => {}
         }

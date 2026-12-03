@@ -5,6 +5,7 @@ pub mod graph;
 pub mod interpolate;
 pub mod logs;
 pub mod plan;
+pub mod probe;
 pub mod reload;
 pub mod ui;
 pub mod validate;

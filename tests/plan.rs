@@ -235,3 +235,32 @@ fn env_files_load_per_profile() {
     assert_eq!(p.tasks[0].env["SECRET"], "dev");
     assert_eq!(p.tasks[0].cwd, PathBuf::from(&c.base_dir));
 }
+
+#[test]
+fn ready_when_checks_resolve_and_validate() {
+    let resolve = |yaml: &str| {
+        let cfg = Config::from_str(yaml, "/tmp/p/procgraph.yaml".into(), "/tmp/p".into()).unwrap();
+        plan::resolve(
+            &cfg,
+            &Selection {
+                all: true,
+                ..Default::default()
+            },
+        )
+    };
+    let p = resolve("tasks:\n  db: { ready_when: { tcp: 3306 } }\n").unwrap();
+    assert_eq!(
+        p.tasks[0].ready_when.as_ref().unwrap().check,
+        procgraph::plan::Probe::Tcp("127.0.0.1:3306".into())
+    );
+    let err = |yaml: &str| format!("{:#}", resolve(yaml).unwrap_err());
+    assert!(err("tasks:\n  a: { kind: oneshot }\n").contains("needs a `cmd`"));
+    assert!(
+        err("tasks:\n  a: { kind: service, ready_when: { tcp: '1' } }\n")
+            .contains("service needs a `cmd`")
+    );
+    assert!(err("tasks:\n  a: { ready_when: { http: 'https://x' } }\n").contains("http:// URL"));
+    assert!(
+        err("tasks:\n  a: { ready_when: { tcp: '1', cmd: 'true' } }\n").contains("exactly one")
+    );
+}

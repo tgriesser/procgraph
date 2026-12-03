@@ -166,10 +166,11 @@ targets:
 | `kind` | `oneshot` (default) runs to completion. `service` is long-lived. |
 | `depends_on` | Task names or matrix group names (one or a list). |
 | `ready_on` | Regex matched against each output line with ANSI stripped. The task counts as satisfied once it matches. A service without `ready_on` is satisfied as soon as it starts. |
+| `ready_when` | A check procgraph polls: `{ tcp: 3306 }` (or `host:port`), `{ http: "http://localhost:9100/health" }` (2xx/3xx), or `{ cmd: "mysqladmin ping" }` (exit 0), plus an optional `interval` (default 500ms). A service is ready once this passes (and `ready_on` matches, if set). A oneshot is done once it exits 0 *and* this passes. A task with `ready_when` and no `cmd` just waits, e.g. for a database started elsewhere. |
 | `fail_on` | Regex. A matching line fails the task and stops it. |
-| `ready_timeout` | Fail if `ready_on` hasn't matched in this long (`500ms`, `5s`, `2m`). |
+| `ready_timeout` | Fail if the task isn't ready in this long (`500ms`, `5s`, `2m`): `ready_on` hasn't matched or `ready_when` hasn't passed. |
 | `restart` | For services: `never` (default), `on-failure`, or `always`. Backoff starts at 500ms, doubles up to 10s, and resets once the service has stayed up for 10s. |
-| `watch` | Globs (one, a list, or `{ paths, ignore, debounce }`). A change restarts a running task, or re-runs a finished one. Debounce defaults to 300ms. |
+| `watch` | Globs (one, a list, or `{ paths, ignore, debounce }`). A change restarts a running task, or re-runs a finished one. Debounce defaults to 300ms. Changes to files that are older than the task's current run are ignored, since the run already saw them (the OS can report writes late, e.g. a dependency's build output). |
 | `retry` | For oneshots: `{ attempts: 1, before: other-task, delay: 500ms }`. `before` must succeed before each retry. |
 | `when` | All conditions must hold, otherwise the task is **skipped**, and skipped tasks count as satisfied. Conditions: `env_set`, `env_unset`, `env: {K: V}`, `file_exists`, `profile`. |
 | `matrix` | Expands the task once per combination of values. |
