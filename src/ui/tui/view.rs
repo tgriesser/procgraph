@@ -406,6 +406,9 @@ fn draw_info(frame: &mut Frame, app: &App, snap: &Snapshot) {
         },
     ));
     lines.push(kv("cwd", t.cwd.display().to_string()));
+    if t.tty {
+        lines.push(kv("terminal", "runs in a pseudo-terminal".to_string()));
+    }
     lines.push(kv("depends on", names(&t.deps)));
     lines.push(kv("needed by", names(&t.dependents)));
     if let Some(r) = &t.ready_on {

@@ -42,6 +42,7 @@ export const TASK_FIELDS = [
   { key: 'matrix', label: 'Matrix', type: 'matrix', help: 'Runs the task once per combination of values; refer to them as `${var}`.' },
   { key: 'name', label: 'Instance name', type: 'text', mono: true, placeholder: 'task:${var}', help: 'Name template for matrix instances. The default is `<task>:<values>`.', show: (d) => d?.matrix },
   { key: 'stop_timeout', label: 'Stop timeout', type: 'duration', help: 'Grace period between SIGTERM and SIGKILL. Overrides `settings.stop_timeout`.' },
+  { key: 'tty', label: 'Run in a terminal', type: 'bool', default: false, help: 'Runs the command in a pseudo-terminal, for programs that only do something (prompt, open a login page, draw progress) on a terminal. stdout and stderr arrive as one stream.' },
 ];
 
 export const TARGET_FIELDS = [

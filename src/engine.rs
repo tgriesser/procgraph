@@ -6,10 +6,12 @@ use crate::logs::{LogLine, LogStore, Stream, now_ms, strip_ansi};
 use crate::plan::Plan;
 use crate::watch;
 use anyhow::Result;
+use nix::pty::{Winsize, openpty};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::os::fd::OwnedFd;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
@@ -851,12 +853,14 @@ impl Supervisor {
                 self.sys(i, format!("✗ {desc}"));
             }
             Kind::Service => {
+                // A service that quits before it's ready never did its job, whatever the code.
+                let before_ready = rt.status.ready_at.is_none();
+                let ok = ok && !before_ready;
                 let restart = match spec.restart {
                     RestartPolicy::Always => true,
                     RestartPolicy::OnFailure => !ok,
                     RestartPolicy::Never => false,
                 };
-                let before_ready = rt.status.ready_at.is_none() && spec.ready_re.is_some();
                 if restart {
                     if uptime >= BACKOFF_RESET_AFTER {
                         rt.backoff = BACKOFF_INITIAL;
@@ -1073,11 +1077,7 @@ impl Supervisor {
         cmd.args(&settings.shell[1..])
             .arg(&spec.cmd)
             .current_dir(&spec.cwd)
-            .envs(&spec.env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
+            .envs(&spec.env);
         if settings.force_color && std::env::var_os("NO_COLOR").is_none() {
             for key in ["FORCE_COLOR", "CLICOLOR_FORCE"] {
                 if !spec.env.contains_key(key) && std::env::var_os(key).is_none() {
@@ -1085,8 +1085,31 @@ impl Supervisor {
                 }
             }
         }
+        let master = if spec.tty {
+            match attach_pty(&mut cmd, &spec.env) {
+                Ok(master) => Some(master),
+                Err(e) => {
+                    let msg = format!("failed to open a pseudo-terminal: {e}");
+                    rt.set(TaskState::Failed, Some(msg.clone()));
+                    self.sys(i, format!("✗ {msg}"));
+                    return;
+                }
+            }
+        } else {
+            // stdin stays open (never written) until the child exits, as with Node's
+            // child_process: some watchers (esbuild) stop when stdin closes.
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0);
+            None
+        };
 
-        let mut child = match cmd.spawn() {
+        let spawned = cmd.spawn();
+        // The Command holds the pty's slave side; drop it so the master sees EOF once the
+        // child (and anything it left behind) closes the terminal.
+        drop(cmd);
+        let mut child = match spawned {
             Ok(child) => child,
             Err(e) => {
                 let msg = format!("failed to start: {e} (cwd {})", spec.cwd.display());
@@ -1107,25 +1130,33 @@ impl Supervisor {
         rt.set(TaskState::Running, None);
 
         let tx = self.tx.clone();
-        let mut out = tokio::spawn(pump(
-            child.stdout.take().unwrap(),
-            tx.clone(),
-            run,
-            Stream::Stdout,
-        ));
-        let mut err = tokio::spawn(pump(
-            child.stderr.take().unwrap(),
-            tx.clone(),
-            run,
-            Stream::Stderr,
-        ));
+        let mut pumps = match master {
+            Some(master) => vec![pump_pty(master, tx.clone(), run)],
+            None => vec![
+                tokio::spawn(pump(
+                    child.stdout.take().unwrap(),
+                    tx.clone(),
+                    run,
+                    Stream::Stdout,
+                )),
+                tokio::spawn(pump(
+                    child.stderr.take().unwrap(),
+                    tx.clone(),
+                    run,
+                    Stream::Stderr,
+                )),
+            ],
+        };
+        let stdin = child.stdin.take();
         tokio::spawn(async move {
             let status = child.wait().await;
+            drop(stdin);
             // Let buffered output land before the exit; a lingering grandchild may hold the
             // pipes open, so don't wait forever.
             let _ = tokio::time::timeout(Duration::from_millis(250), async {
-                let _ = (&mut out).await;
-                let _ = (&mut err).await;
+                for pump in &mut pumps {
+                    let _ = pump.await;
+                }
             })
             .await;
             let (code, signal) = match status {
@@ -1137,7 +1168,7 @@ impl Supervisor {
                 code,
                 signal,
             });
-            for pump in [out, err] {
+            for pump in pumps {
                 if !pump.is_finished() {
                     let _ = pump.await;
                 }
@@ -1380,25 +1411,98 @@ async fn pump(
         match reader.read_until(b'\n', &mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(_) => {
-                while matches!(buf.last(), Some(b'\n' | b'\r')) {
-                    buf.pop();
-                }
-                let text = String::from_utf8_lossy(&buf);
-                // Progress bars redraw with `\r`; keep only the final state of the line.
-                let text = text.rsplit('\r').next().unwrap_or_default().to_string();
-                if tx
-                    .send(Internal::Line {
-                        token,
-                        stream,
-                        text,
-                    })
-                    .is_err()
-                {
+                if !send_line(&mut buf, &tx, token, stream) {
                     break;
                 }
             }
         }
     }
+}
+
+/// Reads a pty master on its own thread: a blocking read is the portable way to wait on a
+/// pty (macOS kqueue doesn't support them), and a detached thread can't hold up runtime
+/// shutdown the way a `spawn_blocking` task would. The returned task finishes with it.
+fn pump_pty(
+    master: OwnedFd,
+    tx: mpsc::UnboundedSender<Internal>,
+    token: u64,
+) -> tokio::task::JoinHandle<()> {
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(std::fs::File::from(master));
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            // Once every slave fd is closed, reads fail with EIO (Linux) or return 0.
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if !send_line(&mut buf, &tx, token, Stream::Stdout) {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = done_tx.send(());
+    });
+    tokio::spawn(async move {
+        let _ = done_rx.await;
+    })
+}
+
+/// Sends one line of output; false once the supervisor is gone.
+fn send_line(
+    buf: &mut Vec<u8>,
+    tx: &mpsc::UnboundedSender<Internal>,
+    token: u64,
+    stream: Stream,
+) -> bool {
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    let text = String::from_utf8_lossy(buf);
+    // Progress bars redraw with `\r`; keep only the final state of the line.
+    let text = text.rsplit('\r').next().unwrap_or_default().to_string();
+    tx.send(Internal::Line {
+        token,
+        stream,
+        text,
+    })
+    .is_ok()
+}
+
+const PTY_SIZE: Winsize = Winsize {
+    ws_row: 40,
+    ws_col: 120,
+    ws_xpixel: 0,
+    ws_ypixel: 0,
+};
+
+/// Wires `cmd` to a new pseudo-terminal and returns its master side. The child starts a new
+/// session with the pty as its controlling terminal, so its pgid is still its pid.
+fn attach_pty(
+    cmd: &mut tokio::process::Command,
+    env: &indexmap::IndexMap<String, String>,
+) -> std::io::Result<OwnedFd> {
+    let pty = openpty(&PTY_SIZE, None)?;
+    cmd.stdin(Stdio::from(pty.slave.try_clone()?))
+        .stdout(Stdio::from(pty.slave.try_clone()?))
+        .stderr(Stdio::from(pty.slave));
+    if !env.contains_key("TERM") && std::env::var_os("TERM").is_none() {
+        cmd.env("TERM", "xterm-256color");
+    }
+    // SAFETY: only async-signal-safe calls (setsid, ioctl) between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            nix::unistd::setsid()?;
+            if nix::libc::ioctl(0, nix::libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(pty.master)
 }
 
 fn signal_group(pgid: i32, sig: Signal) {

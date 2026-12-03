@@ -156,6 +156,9 @@ pub struct RawTask {
     pub retry: Option<RawRetry>,
     pub matrix: Option<IndexMap<String, Vec<String>>>,
     pub stop_timeout: Option<DurationSpec>,
+    /// Run in a pseudo-terminal, for programs that behave differently when not on a terminal.
+    #[serde(default)]
+    pub tty: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, PartialEq, Eq)]
