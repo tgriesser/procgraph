@@ -70,6 +70,8 @@ pub struct TaskSpec {
     pub retry: Option<RetrySpec>,
     #[serde(serialize_with = "ms")]
     pub stop_timeout: Duration,
+    /// Run in a pseudo-terminal: stdin, stdout and stderr are its slave side.
+    pub tty: bool,
     /// False for tasks that are only in the plan because something may need them on demand
     /// (e.g. a `retry.before` task). They stay idle until started.
     pub autostart: bool,
@@ -659,6 +661,7 @@ fn resolve_task(
             delay: r.delay.map(|d| d.0).unwrap_or(Duration::from_millis(500)),
         }),
         stop_timeout: raw.stop_timeout.map(|d| d.0).unwrap_or(default_stop),
+        tty: raw.tty,
         autostart: true,
     })
 }

@@ -457,6 +457,7 @@ function renderDetails() {
       ['Skipped', t.skip],
       ['Starts', t.autostart ? 'automatically' : 'on demand'],
       ['Stop timeout', fmtDur(t.stop_timeout)],
+      ['Terminal', t.tty ? 'runs in a pseudo-terminal' : null],
       ['Runs', `${st.runs}${st.restarts ? ` (${st.restarts} automatic restarts)` : ''}`],
       ['Exit code', st.exit_code !== null ? String(st.exit_code) : null],
     ]),

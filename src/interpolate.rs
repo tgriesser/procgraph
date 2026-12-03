@@ -83,10 +83,17 @@ fn expand(
         .map(|(i, _)| i)
         .unwrap_or(body.len());
     let name = &body[..name_len];
+    let op = &body[name_len..];
+    let supported =
+        !name.is_empty() && (op.is_empty() || op.starts_with(":-") || op.starts_with(":?"));
+    // In Keep mode the text goes to a shell, which has many more expansion forms
+    // (`${#arr[@]}`, `${!ref}`, `${x/a/b}`); leave anything we don't handle to it.
+    if unknown == Unknown::Keep && !supported {
+        return Ok(None);
+    }
     if name.is_empty() {
         bail!("invalid variable reference `${{{body}}}`");
     }
-    let op = &body[name_len..];
     let value = lookup(name);
     if unknown == Unknown::Keep && value.is_none() {
         return Ok(None);
@@ -147,5 +154,13 @@ mod tests {
     fn keep_mode_leaves_unknowns_for_the_shell() {
         let s = interpolate("${A} $A ${i} $i ${HOME:-x} $$", &vars, Unknown::Keep).unwrap();
         assert_eq!(s, "alpha alpha ${i} $i ${HOME:-x} $$");
+    }
+
+    #[test]
+    fn keep_mode_leaves_other_shell_expansions_alone() {
+        let shell = "${#arr[@]} ${arr[*]} ${!ref} ${1} ${A^^} ${A/a/b} ${A%%.*}";
+        assert_eq!(interpolate(shell, &vars, Unknown::Keep).unwrap(), shell);
+        assert!(run("${#arr[@]}").is_err());
+        assert!(run("${A/a/b}").is_err());
     }
 }

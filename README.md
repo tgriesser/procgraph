@@ -162,8 +162,8 @@ targets:
 
 | field | meaning |
 | --- | --- |
-| `cmd` | Shell command, run with `settings.shell` in its own process group. |
-| `kind` | `oneshot` (default) runs to completion. `service` is long-lived. |
+| `cmd` | Shell command, run with `settings.shell` in its own process group. Its stdin is open but never written to (some watchers, like `esbuild --watch`, stop when stdin closes). |
+| `kind` | `oneshot` (default) runs to completion. `service` is long-lived; one that exits before it's ready fails, whatever its exit code. |
 | `depends_on` | Task names or matrix group names (one or a list). |
 | `ready_on` | Regex matched against each output line with ANSI stripped. The task counts as satisfied once it matches. A service without `ready_on` is satisfied as soon as it starts. |
 | `ready_when` | A check procgraph polls: `{ tcp: 3306 }` (or `host:port`), `{ http: "http://localhost:9100/health" }` (2xx/3xx), or `{ cmd: "mysqladmin ping" }` (exit 0), plus an optional `interval` (default 500ms). A service is ready once this passes (and `ready_on` matches, if set). A oneshot is done once it exits 0 *and* this passes. A task with `ready_when` and no `cmd` just waits, e.g. for a database started elsewhere. |
@@ -176,6 +176,7 @@ targets:
 | `matrix` | Expands the task once per combination of values. |
 | `cwd`, `env`, `env_file` | Per-task working directory and environment. |
 | `stop_timeout` | Per-task override of `settings.stop_timeout`. |
+| `tty` | `true` runs the command in a pseudo-terminal, for programs that act differently without one (an interactive login step that only runs when `stdin` is a TTY, progress output). stdout and stderr arrive as one stream. |
 | `description` | Shown in `list`, the TUI and the dashboard. |
 
 ### Targets
