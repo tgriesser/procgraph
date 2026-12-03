@@ -9,13 +9,14 @@ use anyhow::Result;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::sync::{broadcast, mpsc, watch as tokio_watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch as tokio_watch};
 
 const BACKOFF_INITIAL: Duration = Duration::from_millis(500);
 const BACKOFF_MAX: Duration = Duration::from_secs(10);
@@ -107,9 +108,47 @@ pub struct RunStatus {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    Task { id: usize, status: TaskStatus },
-    Log { line: LogLine },
-    Run { status: RunStatus },
+    Task {
+        id: usize,
+        status: TaskStatus,
+    },
+    Log {
+        line: LogLine,
+    },
+    Run {
+        status: RunStatus,
+    },
+    /// The plan was replaced by a reload; task ids may have changed.
+    Plan {
+        summary: ReloadSummary,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct ReloadSummary {
+    pub generation: u64,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub changed: Vec<String>,
+}
+
+impl ReloadSummary {
+    pub fn short(&self) -> String {
+        format!(
+            "+{} −{} ~{}",
+            self.added.len(),
+            self.removed.len(),
+            self.changed.len()
+        )
+    }
+}
+
+/// A consistent snapshot: `statuses` is indexed by `plan`'s task ids.
+#[derive(Clone)]
+pub struct View {
+    pub plan: Arc<Plan>,
+    pub statuses: Vec<TaskStatus>,
+    pub run: RunStatus,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -125,12 +164,14 @@ pub enum Command {
     ForceShutdown,
 }
 
-pub struct Shared {
-    pub plan: Arc<Plan>,
-    pub logs: LogStore,
-    status: RwLock<Vec<TaskStatus>>,
-    run: RwLock<RunStatus>,
+struct Shared {
+    logs: LogStore,
+    view: RwLock<View>,
     events: broadcast::Sender<Event>,
+}
+
+enum Control {
+    Reload(Box<Plan>, oneshot::Sender<Result<ReloadSummary, String>>),
 }
 
 /// Cheap to clone; every clone talks to the same supervisor.
@@ -138,6 +179,7 @@ pub struct Shared {
 pub struct Engine {
     shared: Arc<Shared>,
     cmd: mpsc::UnboundedSender<Command>,
+    ctl: mpsc::UnboundedSender<Control>,
     stopped: tokio_watch::Receiver<bool>,
 }
 
@@ -148,52 +190,73 @@ impl Engine {
         let n = plan.tasks.len();
         let rt: Vec<Rt> = plan.tasks.iter().map(Rt::new).collect();
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let statuses: Vec<TaskStatus> = rt.iter().map(|r| r.status.clone()).collect();
         let shared = Arc::new(Shared {
-            plan: plan.clone(),
             logs: LogStore::new(n),
-            status: RwLock::new(rt.iter().map(|r| r.status.clone()).collect()),
-            run: RwLock::new(RunStatus::default()),
+            view: RwLock::new(View {
+                plan: plan.clone(),
+                statuses: statuses.clone(),
+                run: RunStatus::default(),
+            }),
             events,
         });
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
         let (int_tx, int_rx) = mpsc::unbounded_channel();
         let (watch_tx, watch_rx) = mpsc::unbounded_channel();
         let watcher = watch::start(&plan, watch_tx)?;
         let (stopped_tx, stopped_rx) = tokio_watch::channel(false);
         let sup = Supervisor {
-            published: rt.iter().map(|r| r.status.clone()).collect(),
+            plan,
+            published: statuses,
             shared: shared.clone(),
             rt,
             tx: int_tx,
             shutting_down: false,
             run_status: RunStatus::default(),
             shutdown_pgids: Vec::new(),
+            next_token: 0,
+            owners: HashMap::new(),
+            orphans: HashMap::new(),
+            generation: 0,
         };
-        tokio::spawn(sup.run(cmd_rx, int_rx, watch_rx, watcher, stopped_tx));
+        tokio::spawn(sup.run(cmd_rx, ctl_rx, int_rx, watch_rx, watcher, stopped_tx));
         Ok(Engine {
             shared,
             cmd: cmd_tx,
+            ctl: ctl_tx,
             stopped: stopped_rx,
         })
     }
 
-    pub fn plan(&self) -> &Plan {
-        &self.shared.plan
+    pub fn plan(&self) -> Arc<Plan> {
+        self.shared.view.read().unwrap().plan.clone()
     }
-    pub fn plan_arc(&self) -> Arc<Plan> {
-        self.shared.plan.clone()
+    pub fn view(&self) -> View {
+        self.shared.view.read().unwrap().clone()
     }
     pub fn logs(&self) -> &LogStore {
         &self.shared.logs
     }
     pub fn statuses(&self) -> Vec<TaskStatus> {
-        self.shared.status.read().unwrap().clone()
+        self.shared.view.read().unwrap().statuses.clone()
     }
     pub fn status(&self, id: usize) -> TaskStatus {
-        self.shared.status.read().unwrap()[id].clone()
+        self.shared.view.read().unwrap().statuses[id].clone()
     }
     pub fn run_status(&self) -> RunStatus {
-        self.shared.run.read().unwrap().clone()
+        self.shared.view.read().unwrap().run.clone()
+    }
+    /// Swaps in a new plan. Tasks are matched by name: unchanged ones keep running, changed
+    /// ones restart, new ones start (if `autostart`) and removed ones are stopped.
+    pub async fn reload(&self, plan: Plan) -> Result<ReloadSummary> {
+        let (tx, rx) = oneshot::channel();
+        self.ctl
+            .send(Control::Reload(Box::new(plan), tx))
+            .map_err(|_| anyhow::anyhow!("procgraph has stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("procgraph has stopped"))?
+            .map_err(|e| anyhow::anyhow!(e))
     }
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.shared.events.subscribe()
@@ -218,36 +281,38 @@ enum After {
     Failed(String),
 }
 
+/// Everything a child process or timer reports back carries the spawn `token` it belongs to,
+/// which stays meaningful when a reload renumbers tasks.
 enum Internal {
     Line {
-        task: usize,
-        run: u64,
+        token: u64,
         stream: Stream,
         text: String,
     },
     Exit {
-        task: usize,
-        run: u64,
+        token: u64,
         code: Option<i32>,
         signal: Option<i32>,
     },
+    /// Both output pipes have closed; no more lines will arrive for this token.
+    Closed {
+        token: u64,
+    },
     Escalate {
-        task: usize,
-        run: u64,
+        token: u64,
         pgid: i32,
     },
     ReadyTimeout {
-        task: usize,
-        run: u64,
+        token: u64,
     },
     Respawn {
-        task: usize,
-        run: u64,
+        token: u64,
     },
 }
 
 struct Rt {
     status: TaskStatus,
+    /// Token of the most recent spawn; 0 before the first.
     run: u64,
     pgid: Option<i32>,
     after: Option<After>,
@@ -296,6 +361,7 @@ impl Rt {
 }
 
 struct Supervisor {
+    plan: Arc<Plan>,
     shared: Arc<Shared>,
     rt: Vec<Rt>,
     published: Vec<TaskStatus>,
@@ -303,36 +369,71 @@ struct Supervisor {
     shutting_down: bool,
     run_status: RunStatus,
     shutdown_pgids: Vec<i32>,
+    next_token: u64,
+    /// Spawn token -> task, for tokens whose output may still arrive.
+    owners: HashMap<u64, usize>,
+    /// Processes of tasks a reload removed, by token -> process group. Tracked until they exit.
+    orphans: HashMap<u64, i32>,
+    generation: u64,
+}
+
+enum Wake {
+    Cmd(Option<Command>),
+    Ctl(Control),
+    Internal(Internal),
+    Watch(usize, PathBuf),
 }
 
 impl Supervisor {
     async fn run(
         mut self,
         mut cmd_rx: mpsc::UnboundedReceiver<Command>,
+        mut ctl_rx: mpsc::UnboundedReceiver<Control>,
         mut int_rx: mpsc::UnboundedReceiver<Internal>,
         mut watch_rx: mpsc::UnboundedReceiver<(usize, PathBuf)>,
-        watcher: Option<watch::WatchHandle>,
+        mut watcher: Option<watch::WatchHandle>,
         stopped_tx: tokio_watch::Sender<bool>,
     ) {
         let mut cmd_open = true;
         self.schedule();
         self.publish();
         loop {
-            if self.shutting_down && self.rt.iter().all(|r| r.pgid.is_none()) {
+            if self.shutting_down
+                && self.orphans.is_empty()
+                && self.rt.iter().all(|r| r.pgid.is_none())
+            {
                 break;
             }
-            tokio::select! {
-                cmd = cmd_rx.recv(), if cmd_open => match cmd {
-                    Some(cmd) => self.on_command(cmd),
-                    None => {
-                        cmd_open = false;
-                        if !self.shutting_down {
-                            self.on_command(Command::Shutdown);
-                        }
+            let wake = tokio::select! {
+                cmd = cmd_rx.recv(), if cmd_open => Wake::Cmd(cmd),
+                Some(ctl) = ctl_rx.recv() => Wake::Ctl(ctl),
+                Some(ev) = int_rx.recv() => Wake::Internal(ev),
+                Some((task, path)) = watch_rx.recv() => Wake::Watch(task, path),
+            };
+            match wake {
+                Wake::Cmd(Some(cmd)) => self.on_command(cmd),
+                Wake::Cmd(None) => {
+                    cmd_open = false;
+                    if !self.shutting_down {
+                        self.on_command(Command::Shutdown);
                     }
-                },
-                Some(ev) = int_rx.recv() => self.on_internal(ev),
-                Some((task, path)) = watch_rx.recv() => self.on_watch(task, path),
+                }
+                Wake::Ctl(Control::Reload(plan, reply)) => {
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    let result = match watch::start(&plan, tx) {
+                        Err(e) => Err(format!("{e:#}")),
+                        Ok(_) if self.shutting_down => Err("procgraph is shutting down".into()),
+                        Ok(w) => {
+                            // Replacing the channel discards events queued for the old plan.
+                            watcher = w;
+                            watch_rx = rx;
+                            Ok(self.reload(*plan))
+                        }
+                    };
+                    let _ = reply.send(result);
+                }
+                Wake::Internal(ev) => self.on_internal(ev),
+                Wake::Watch(task, path) => self.on_watch(task, path),
             }
             self.schedule();
             self.publish();
@@ -345,7 +446,11 @@ impl Supervisor {
     }
 
     fn plan(&self) -> &Plan {
-        &self.shared.plan
+        &self.plan
+    }
+
+    fn task_of_token(&self, token: u64) -> Option<usize> {
+        self.rt.iter().position(|r| r.run == token)
     }
 
     fn sys(&self, task: usize, msg: impl AsRef<str>) {
@@ -403,6 +508,7 @@ impl Supervisor {
             Command::Shutdown => {
                 self.shutting_down = true;
                 self.run_status.shutting_down = true;
+                self.shutdown_pgids.extend(self.orphans.values().copied());
                 for rt in &mut self.rt {
                     rt.retry_after = None;
                     if matches!(
@@ -416,6 +522,10 @@ impl Supervisor {
             Command::ForceShutdown => {
                 self.shutting_down = true;
                 self.run_status.shutting_down = true;
+                for &pg in self.orphans.values() {
+                    signal_group(pg, Signal::SIGKILL);
+                    self.shutdown_pgids.push(pg);
+                }
                 for i in 0..n {
                     if let Some(pg) = self.rt[i].pgid {
                         self.sys(i, "force killing");
@@ -478,7 +588,7 @@ impl Supervisor {
                 rt.set(TaskState::Waiting, None);
             }
             if newly || n == i {
-                stack.extend(self.shared.plan.tasks[n].deps.iter().copied());
+                stack.extend(self.plan.tasks[n].deps.iter().copied());
             }
         }
     }
@@ -514,16 +624,18 @@ impl Supervisor {
     fn on_internal(&mut self, ev: Internal) {
         match ev {
             Internal::Line {
-                task,
-                run,
+                token,
                 stream,
                 text,
             } => {
+                let Some(&task) = self.owners.get(&token) else {
+                    return;
+                };
                 let line = self.shared.logs.push(task, stream, &text);
                 let _ = self.shared.events.send(Event::Log { line });
-                let spec = &self.shared.plan.tasks[task];
+                let spec = &self.plan.tasks[task];
                 let rt = &self.rt[task];
-                if run != rt.run || rt.after.is_some() {
+                if token != rt.run || rt.after.is_some() {
                     return;
                 }
                 let state = rt.status.state;
@@ -545,33 +657,45 @@ impl Supervisor {
                 }
             }
             Internal::Exit {
-                task,
-                run,
+                token,
                 code,
                 signal,
-            } => self.on_exit(task, run, code, signal),
-            Internal::Escalate { task, run, pgid } => {
+            } => match self.owners.get(&token) {
+                Some(&task) => self.on_exit(task, token, code, signal),
+                None => {
+                    self.orphans.remove(&token);
+                }
+            },
+            Internal::Closed { token } => {
+                self.owners.remove(&token);
+            }
+            Internal::Escalate { token, pgid } => {
                 if killpg(Pid::from_raw(pgid), None).is_ok() {
                     signal_group(pgid, Signal::SIGKILL);
-                    if self.rt[task].run == run {
+                    if let Some(task) = self.task_of_token(token) {
                         let t = self.plan().tasks[task].stop_timeout;
                         self.sys(task, format!("did not stop within {}; killed", fmt_dur(t)));
                     }
                 }
             }
-            Internal::ReadyTimeout { task, run } => {
+            Internal::ReadyTimeout { token } => {
+                let Some(task) = self.task_of_token(token) else {
+                    return;
+                };
                 let rt = &self.rt[task];
-                if rt.run == run && rt.status.state == TaskState::Running && rt.after.is_none() {
+                if rt.status.state == TaskState::Running && rt.after.is_none() {
                     let t = self.plan().tasks[task].ready_timeout.unwrap_or_default();
                     let msg = format!("not ready after {}", fmt_dur(t));
                     self.sys(task, format!("{msg}; stopping"));
                     self.begin_stop(task, After::Failed(msg));
                 }
             }
-            Internal::Respawn { task, run } => {
-                let rt = &mut self.rt[task];
-                if rt.run == run && rt.status.state == TaskState::Restarting {
-                    rt.set(TaskState::Waiting, None);
+            Internal::Respawn { token } => {
+                if let Some(task) = self.task_of_token(token) {
+                    let rt = &mut self.rt[task];
+                    if rt.status.state == TaskState::Restarting {
+                        rt.set(TaskState::Waiting, None);
+                    }
                 }
             }
         }
@@ -581,7 +705,7 @@ impl Supervisor {
         if self.rt[i].run != run {
             return;
         }
-        let spec = self.shared.plan.tasks[i].clone();
+        let spec = self.plan.tasks[i].clone();
         let now = now_ms();
         let rt = &mut self.rt[i];
         rt.pgid = None;
@@ -641,7 +765,7 @@ impl Supervisor {
                 } else {
                     rt.set(TaskState::Restarting, Some(desc.clone()));
                     self.sys(i, format!("{desc}; retrying in {}", fmt_dur(retry.delay)));
-                    self.timer(retry.delay, Internal::Respawn { task: i, run });
+                    self.timer(retry.delay, Internal::Respawn { token: run });
                 }
             }
             Kind::Oneshot => {
@@ -664,7 +788,7 @@ impl Supervisor {
                     rt.status.restarts += 1;
                     rt.set(TaskState::Restarting, Some(desc.clone()));
                     self.sys(i, format!("{desc}; restarting in {}", fmt_dur(delay)));
-                    self.timer(delay, Internal::Respawn { task: i, run });
+                    self.timer(delay, Internal::Respawn { token: run });
                 } else if ok {
                     rt.set(TaskState::Succeeded, None);
                     self.sys(i, desc);
@@ -718,8 +842,7 @@ impl Supervisor {
         self.timer(
             timeout,
             Internal::Escalate {
-                task: i,
-                run,
+                token: run,
                 pgid: pg,
             },
         );
@@ -756,9 +879,15 @@ impl Supervisor {
                 if !self.rt[i].wanted {
                     continue;
                 }
-                let plan = self.shared.plan.clone();
+                let plan = self.plan.clone();
                 let deps = &plan.tasks[i].deps;
                 match self.rt[i].status.state {
+                    TaskState::Waiting if plan.tasks[i].skip.is_some() => {
+                        let rt = &mut self.rt[i];
+                        rt.wanted = false;
+                        rt.set(TaskState::Skipped, plan.tasks[i].skip.clone());
+                        changed = true;
+                    }
                     TaskState::Waiting => {
                         if let Some(b) = self.rt[i].retry_after {
                             let bs = self.rt[b].status.state;
@@ -809,12 +938,13 @@ impl Supervisor {
     }
 
     fn spawn(&mut self, i: usize) {
-        let plan = self.shared.plan.clone();
+        let plan = self.plan.clone();
         let spec = &plan.tasks[i];
         let settings = &plan.settings;
+        self.next_token += 1;
+        let run = self.next_token;
         let rt = &mut self.rt[i];
-        rt.run += 1;
-        let run = rt.run;
+        rt.run = run;
 
         let mut cmd = tokio::process::Command::new(&settings.shell[0]);
         cmd.args(&settings.shell[1..])
@@ -843,6 +973,7 @@ impl Supervisor {
             }
         };
         let pid = child.id().unwrap_or_default();
+        self.owners.insert(run, i);
         rt.pgid = Some(pid as i32);
         rt.status.pid = Some(pid);
         rt.status.runs += 1;
@@ -853,17 +984,15 @@ impl Supervisor {
         rt.set(TaskState::Running, None);
 
         let tx = self.tx.clone();
-        let out = tokio::spawn(pump(
+        let mut out = tokio::spawn(pump(
             child.stdout.take().unwrap(),
             tx.clone(),
-            i,
             run,
             Stream::Stdout,
         ));
-        let err = tokio::spawn(pump(
+        let mut err = tokio::spawn(pump(
             child.stderr.take().unwrap(),
             tx.clone(),
-            i,
             run,
             Stream::Stderr,
         ));
@@ -872,8 +1001,8 @@ impl Supervisor {
             // Let buffered output land before the exit; a lingering grandchild may hold the
             // pipes open, so don't wait forever.
             let _ = tokio::time::timeout(Duration::from_millis(250), async {
-                let _ = out.await;
-                let _ = err.await;
+                let _ = (&mut out).await;
+                let _ = (&mut err).await;
             })
             .await;
             let (code, signal) = match status {
@@ -881,11 +1010,16 @@ impl Supervisor {
                 Err(_) => (None, None),
             };
             let _ = tx.send(Internal::Exit {
-                task: i,
-                run,
+                token: run,
                 code,
                 signal,
             });
+            for pump in [out, err] {
+                if !pump.is_finished() {
+                    let _ = pump.await;
+                }
+            }
+            let _ = tx.send(Internal::Closed { token: run });
         });
 
         let cwd_note = if spec.cwd != plan.base_dir {
@@ -913,7 +1047,7 @@ impl Supervisor {
         if let Some(t) = spec.ready_timeout
             && spec.ready_re.is_some()
         {
-            self.timer(t, Internal::ReadyTimeout { task: i, run });
+            self.timer(t, Internal::ReadyTimeout { token: run });
         }
     }
 
@@ -921,14 +1055,14 @@ impl Supervisor {
         for (i, rt) in self.rt.iter().enumerate() {
             if rt.status != self.published[i] {
                 self.published[i] = rt.status.clone();
-                self.shared.status.write().unwrap()[i] = rt.status.clone();
+                self.shared.view.write().unwrap().statuses[i] = rt.status.clone();
                 let _ = self.shared.events.send(Event::Task {
                     id: i,
                     status: rt.status.clone(),
                 });
             }
         }
-        let plan = &self.shared.plan;
+        let plan = &self.plan;
         self.run_status.ready = !plan.roots.is_empty()
             && plan
                 .roots
@@ -951,21 +1085,166 @@ impl Supervisor {
                 self.run_status.finished = Some(ok);
             }
         }
-        let mut shared_run = self.shared.run.write().unwrap();
-        if *shared_run != self.run_status {
-            *shared_run = self.run_status.clone();
+        let mut view = self.shared.view.write().unwrap();
+        if view.run != self.run_status {
+            view.run = self.run_status.clone();
             let _ = self.shared.events.send(Event::Run {
                 status: self.run_status.clone(),
             });
         }
     }
+
+    fn reload(&mut self, new: Plan) -> ReloadSummary {
+        let old = std::mem::replace(&mut self.plan, Arc::new(new));
+        let new = self.plan.clone();
+        let by_name: HashMap<&str, usize> =
+            old.tasks.iter().map(|t| (t.name.as_str(), t.id)).collect();
+        let mut old_rt: Vec<Option<Rt>> =
+            std::mem::take(&mut self.rt).into_iter().map(Some).collect();
+        let mut map: Vec<Option<usize>> = vec![None; old.tasks.len()];
+        self.generation += 1;
+        let mut summary = ReloadSummary {
+            generation: self.generation,
+            ..Default::default()
+        };
+        let mut changed = Vec::new();
+        for spec in &new.tasks {
+            let rt = match by_name.get(spec.name.as_str()) {
+                Some(&o) => {
+                    map[o] = Some(spec.id);
+                    if fingerprint(&old, o) != fingerprint(&new, spec.id) {
+                        summary.changed.push(spec.name.clone());
+                        changed.push(spec.id);
+                    }
+                    old_rt[o].take().unwrap()
+                }
+                None => {
+                    summary.added.push(spec.name.clone());
+                    Rt::new(spec)
+                }
+            };
+            self.rt.push(rt);
+        }
+        for (o, rt) in old_rt.into_iter().enumerate() {
+            let Some(rt) = rt else { continue };
+            summary.removed.push(old.tasks[o].name.clone());
+            if let Some(pg) = rt.pgid {
+                if rt.after.is_none() {
+                    signal_group(pg, Signal::SIGTERM);
+                    self.timer(
+                        old.tasks[o].stop_timeout,
+                        Internal::Escalate {
+                            token: rt.run,
+                            pgid: pg,
+                        },
+                    );
+                }
+                self.orphans.insert(rt.run, pg);
+            }
+        }
+        self.owners.retain(|_, t| match map[*t] {
+            Some(n) => {
+                *t = n;
+                true
+            }
+            None => false,
+        });
+        for rt in &mut self.rt {
+            rt.retry_after = rt.retry_after.and_then(|b| map[b]);
+        }
+        self.shared.logs.remap(&map, new.tasks.len());
+
+        for i in changed {
+            self.apply_change(i);
+        }
+        for spec in &new.tasks {
+            let rt = &mut self.rt[spec.id];
+            if spec.autostart && spec.skip.is_none() && !rt.wanted && !rt.user_stopped {
+                rt.wanted = true;
+                if rt.status.state == TaskState::Idle {
+                    rt.set(TaskState::Waiting, None);
+                }
+            }
+        }
+
+        self.run_status.finished = None;
+        self.published = self.rt.iter().map(|r| r.status.clone()).collect();
+        {
+            let mut view = self.shared.view.write().unwrap();
+            view.plan = new;
+            view.statuses = self.published.clone();
+        }
+        let _ = self.shared.events.send(Event::Plan {
+            summary: summary.clone(),
+        });
+        summary
+    }
+
+    fn apply_change(&mut self, i: usize) {
+        let spec = self.plan.tasks[i].clone();
+        let rt = &mut self.rt[i];
+        rt.attempts_left = spec.retry.as_ref().map_or(0, |r| r.attempts);
+        rt.backoff = BACKOFF_INITIAL;
+        if rt.pgid.is_some() {
+            self.sys(i, "definition changed; restarting");
+            self.begin_stop(i, After::Requeue);
+            return;
+        }
+        if rt.user_stopped {
+            return;
+        }
+        if let Some(reason) = &spec.skip {
+            rt.wanted = false;
+            rt.retry_after = None;
+            rt.set(TaskState::Skipped, Some(reason.clone()));
+            return;
+        }
+        match rt.status.state {
+            TaskState::Idle | TaskState::Skipped => {
+                let fresh = Rt::new(&spec);
+                rt.wanted = fresh.wanted;
+                rt.set(fresh.status.state, None);
+            }
+            TaskState::Restarting => rt.set(TaskState::Waiting, None),
+            s if s.settled() && rt.wanted => rt.set(TaskState::Waiting, None),
+            _ => {}
+        }
+    }
+}
+
+/// What a task's definition looks like for change detection: its resolved spec, with
+/// dependencies by name and without fields that don't affect how it runs.
+fn fingerprint(plan: &Plan, i: usize) -> String {
+    let t = &plan.tasks[i];
+    let mut v = serde_json::to_value(t).unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        for k in [
+            "id",
+            "layer",
+            "dependents",
+            "autostart",
+            "description",
+            "group",
+        ] {
+            o.remove(k);
+        }
+        let names = |ids: &[usize]| -> Vec<String> {
+            ids.iter().map(|&d| plan.tasks[d].name.clone()).collect()
+        };
+        o.insert("deps".into(), names(&t.deps).into());
+        if let (Some(r), Some(b)) = (o.get_mut("retry"), t.retry.as_ref().and_then(|r| r.before)) {
+            r["before"] = plan.tasks[b].name.clone().into();
+        }
+        o.insert("shell".into(), plan.settings.shell.clone().into());
+        o.insert("force_color".into(), plan.settings.force_color.into());
+    }
+    v.to_string()
 }
 
 async fn pump(
     reader: impl AsyncRead + Unpin,
     tx: mpsc::UnboundedSender<Internal>,
-    task: usize,
-    run: u64,
+    token: u64,
     stream: Stream,
 ) {
     let mut reader = BufReader::new(reader);
@@ -983,8 +1262,7 @@ async fn pump(
                 let text = text.rsplit('\r').next().unwrap_or_default().to_string();
                 if tx
                     .send(Internal::Line {
-                        task,
-                        run,
+                        token,
                         stream,
                         text,
                     })

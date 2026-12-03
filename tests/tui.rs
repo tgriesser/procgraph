@@ -26,7 +26,7 @@ fn render(app: &mut App, engine: &Engine, w: u16, h: u16) -> String {
     let statuses = engine.statuses();
     let run = engine.run_status();
     let snap = Snapshot {
-        plan: engine.plan(),
+        plan: &engine.plan(),
         statuses: &statuses,
         run: &run,
         logs: engine.logs(),
@@ -71,7 +71,7 @@ async fn renders_tasks_logs_and_overlays() {
     .await
     .unwrap_or_else(|_| panic!("tasks never settled: {:#?}", engine.statuses()));
 
-    let mut app = App::new(engine.plan(), Some("http://127.0.0.1:4545".into()));
+    let mut app = App::new(&engine.plan(), Some("http://127.0.0.1:4545".into()));
     let screen = render(&mut app, &engine, 110, 16);
     println!("{screen}");
     assert!(
@@ -88,7 +88,7 @@ async fn renders_tasks_logs_and_overlays() {
         let statuses = engine.statuses();
         let run = engine.run_status();
         let snap = Snapshot {
-            plan: engine.plan(),
+            plan: &engine.plan(),
             statuses: &statuses,
             run: &run,
             logs: engine.logs(),
@@ -104,7 +104,7 @@ async fn renders_tasks_logs_and_overlays() {
     let statuses = engine.statuses();
     let run = engine.run_status();
     let snap = Snapshot {
-        plan: engine.plan(),
+        plan: &engine.plan(),
         statuses: &statuses,
         run: &run,
         logs: engine.logs(),
@@ -148,6 +148,34 @@ async fn renders_tasks_logs_and_overlays() {
     println!("{screen}");
     assert!(screen.contains("all tasks"), "{screen}");
     assert!(screen.contains("broken │ boom"), "{screen}");
+
+    let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    assert_eq!(app.on_key(ctrl_r, &snap), Some(Action::Reload));
+    assert_eq!(
+        app.on_key(key(KeyCode::Char('w')), &snap),
+        Some(Action::OpenWeb)
+    );
+
+    // After a reload renumbers tasks, the selection follows the task by name and the footer
+    // shows the result.
+    let shifted = YAML.replace("tasks:\n", "tasks:\n  extra: { cmd: \"true\" }\n");
+    let cfg2 = Config::from_str(&shifted, cfg.path.clone(), cfg.base_dir.clone()).unwrap();
+    let all = Selection {
+        all: true,
+        ..Default::default()
+    };
+    let renumbered = plan::resolve(&cfg2, &all).unwrap();
+    assert_ne!(renumbered.task_by_name("server").unwrap().id, server);
+    app.selected = app.order.iter().position(|&id| id == server).unwrap();
+    app.on_reload(&engine.plan(), &renumbered);
+    assert_eq!(
+        renumbered.tasks[app.selected_task().unwrap()].name,
+        "server"
+    );
+    app.on_reload(&renumbered, &engine.plan());
+    assert_eq!(app.selected_task(), Some(server));
+    app.flash("config reloaded: +0 −0 ~1".into(), false);
+    assert!(render(&mut app, &engine, 110, 16).contains("config reloaded: +0 −0 ~1"));
 
     assert_eq!(
         app.on_key(key(KeyCode::Char('q')), &snap),

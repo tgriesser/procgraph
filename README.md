@@ -89,17 +89,23 @@ read it or run `procgraph -c examples/webapp.yaml graph e2e`.
 ## CLI
 
 ```
-procgraph [-c FILE] run [NAMES...] [--profile P] [--set K=V]... [--ui auto|tui|plain|web] [--web] [--port N]
+procgraph [-c FILE] run [NAMES...] [--profile P] [--set K=V]... [--ui auto|tui|plain|web] [--web] [--port N] [--no-launch]
 procgraph [-c FILE] graph [NAMES...] [--profile P] [--set K=V]... [--dot]
 procgraph [-c FILE] list
 procgraph [-c FILE] validate
+procgraph [-c FILE] edit [--port N] [--no-launch]
 ```
 
 - `NAMES` can be targets, tasks, or matrix groups. With no names, procgraph runs the `default` target.
 - Without `-c`, procgraph uses the nearest `procgraph.yaml` (or `.yml`) in the current directory
   or a parent. `$PROCGRAPH_CONFIG` also works.
 - `--ui auto` (the default) picks the TUI on a terminal and plain output when piped or when `$CI` is set.
-- `--web` adds the dashboard. `--port 0` picks a free port. The dashboard only listens on 127.0.0.1.
+- `--web` adds the dashboard and opens it in your browser (`--no-launch` skips that, and so does
+  having `$CI` set). Without `--web`, press `w` in the TUI to start and open it later, or to reopen
+  a closed tab. If the default port is taken, a free one is used; an explicit `--port` is used as
+  given. The dashboard only listens on 127.0.0.1.
+- `edit` opens the config editor in your browser without running anything. If there's no config
+  yet, it starts from a template and creates `procgraph.yaml` (or the `-c` path) on first save.
 - Exit codes: `0` on success or when you quit, `1` when a one-shot run finished with failures,
   `2` on a config error.
 
@@ -247,6 +253,8 @@ Ctrl-C, `q`, **Stop all** in the dashboard, and SIGTERM all shut down the same w
 | `c` | Clear the visible logs. |
 | `i` / `enter` | Task details: command, env, dependencies, watch globs. |
 | `d` | Dependency graph. |
+| `w` | Open the web dashboard in a browser. Starts it first if the run didn't use `--web`. |
+| `^r` | Reload the config file and apply the changes to this run. |
 | `?` | Help. |
 | `q` | Quit. |
 
@@ -260,6 +268,33 @@ Ctrl-C, `q`, **Stop all** in the dashboard, and SIGTERM all shut down the same w
 
 Keys: `j/k` select, `a` all output, `/` search, `r` restart, `1/2/3` switch tabs.
 
+**Config editor** (`procgraph edit`, or **Edit config** in the dashboard) edits the YAML file:
+
+- Forms for settings, profiles, tasks and targets, with a YAML tab that stays in sync. Form edits
+  change only the lines they touch, so comments, key order and formatting are kept.
+- Renaming a task, target or profile updates every reference to it, including matrix instance
+  names like `compile:api`. Deleting one lists the references it will remove.
+- Every change is checked with the same rules as `procgraph validate`. Problems are listed with
+  their line, and the field they belong to is marked in the form. A graph preview shows what
+  any target and profile would run.
+- **Save** writes the file in one step, via a temp file and rename. If the file changed on disk
+  since it was loaded, you're asked whether to load it or overwrite it.
+- During `procgraph run --web`, **Save & apply** (`⌘⇧S`) also reloads the running config.
+
+**Reloading** (Save & apply, `^r` in the TUI, or `POST /api/reload`) re-reads the file and resolves
+it with the run's original targets, profile and `--set` values. Tasks are matched by name:
+
+- Unchanged tasks keep running, with their logs.
+- Changed tasks restart, or re-run if they had finished. Tasks you stopped stay stopped.
+  Changing only a `description` doesn't count as a change.
+- New tasks start, and removed tasks are stopped.
+
+Dependents of a changed task aren't restarted; use `R` for that.
+
+The web server only answers requests addressed to `127.0.0.1` or `localhost`, and rejects changes
+coming from other sites. That keeps a web page you visit from stopping your tasks or saving a
+config that runs commands.
+
 **HTTP API**, used by the dashboard and usable from scripts:
 
 ```
@@ -268,9 +303,17 @@ GET  /api/logs?tail=N              interleaved logs
 GET  /api/tasks/{id}/logs?tail=N
 POST /api/tasks/{id}/{start|stop|restart|restart-tree|clear-logs}
 POST /api/shutdown
-GET  /api/events                   WebSocket: snapshot, then task/log/run events;
+POST /api/reload                   re-read the config file and apply it
+GET  /api/events                   WebSocket: snapshot, then task/log/run/plan events;
                                    also accepts {"action":"restart","task":3}
+GET  /api/config                   {path, exists, text, version, live, selection, profile}
+POST /api/config/validate          {text, target?, profile?} -> {ok, errors, plan, ...}
+PUT  /api/config                   {text, base_version, apply?, force?}; 409 if the file
+                                   changed, 422 if invalid (unless force)
 ```
+
+A `plan` event means the config was reloaded and task ids may have changed; fetch `/api/state`
+again.
 
 ## Coming from gulp
 
@@ -294,6 +337,7 @@ GET  /api/events                   WebSocket: snapshot, then task/log/run events
 
 ```sh
 cargo test                                  # unit + integration tests (engine, plan, TUI, web)
+node --test tests/js/*.test.mjs             # the editor's YAML editing (node 22+)
 cargo clippy --all-targets -- -D warnings
 cargo fmt
 ```
@@ -309,7 +353,11 @@ Layout:
 | `src/watch.rs` | Debounced glob watching (notify + globset) |
 | `src/logs.rs` | Bounded per-task and interleaved log buffers |
 | `src/ui/tui/` | ratatui app (`app.rs` state/keys, `view.rs` drawing) |
-| `src/ui/web/` | axum REST + WebSocket server and the embedded dashboard |
+| `src/validate.rs` | Whole-config checks shared by `validate` and the editor |
+| `src/reload.rs` | Re-resolving a run's config for hot reload |
+| `src/ui/web/` | axum REST + WebSocket server, config API, and the embedded dashboard and editor |
+| `src/ui/web/assets/config-doc.js` | Comment-preserving YAML edits, renames and reference updates |
+| `src/ui/web/assets/vendor/yaml.mjs` | [yaml](https://github.com/eemeli/yaml) 2.9.1 (ISC), bundled into one file |
 | `src/ui/plain.rs` | Prefixed line output |
 
 The UIs talk to the engine only through `Command`s (start/stop/restart/shutdown), a broadcast

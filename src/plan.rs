@@ -100,9 +100,9 @@ pub struct Selection {
     pub all: bool,
 }
 
-struct Instance<'a> {
-    name: String,
-    group: Option<&'a str>,
+pub(crate) struct Instance<'a> {
+    pub(crate) name: String,
+    pub(crate) group: Option<&'a str>,
     raw: &'a RawTask,
     matrix: IndexMap<String, String>,
 }
@@ -442,7 +442,7 @@ fn select<'a>(
     }
 }
 
-fn expand_instances(cfg: &Config) -> Result<Vec<Instance<'_>>> {
+pub(crate) fn expand_instances(cfg: &Config) -> Result<Vec<Instance<'_>>> {
     let mut out = Vec::new();
     for (key, raw) in &cfg.raw.tasks {
         let Some(matrix) = &raw.matrix else {

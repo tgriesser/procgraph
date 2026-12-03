@@ -3,6 +3,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use procgraph::Engine;
 use procgraph::config::{Config, Kind};
 use procgraph::plan::{self, Plan, Selection};
+use procgraph::reload::ConfigSource;
 use procgraph::ui;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -36,6 +37,9 @@ enum Cmd {
         /// Port for the web dashboard (default: settings.port or 4545; 0 picks a free one).
         #[arg(long)]
         port: Option<u16>,
+        /// Don't open the dashboard in a browser (it opens by default with --web or --ui web).
+        #[arg(long)]
+        no_launch: bool,
     },
     /// List targets and tasks.
     List,
@@ -49,6 +53,15 @@ enum Cmd {
     },
     /// Check the config, every target and every profile.
     Validate,
+    /// Open the config editor in the browser (creates the file on first save).
+    Edit {
+        /// Port to serve on (default: settings.port or 4545, else any free port).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Don't open a browser; just print the URL.
+        #[arg(long, alias = "no-open")]
+        no_launch: bool,
+    },
 }
 
 #[derive(Args)]
@@ -110,10 +123,20 @@ fn load(cli: &Cli) -> Result<Config> {
 }
 
 fn real_main(cli: Cli) -> Result<i32> {
+    if let Cmd::Edit { port, no_launch } = &cli.command {
+        return tokio::runtime::Runtime::new()?.block_on(edit(&cli, *port, !*no_launch));
+    }
     let cfg = load(&cli)?;
     match &cli.command {
-        Cmd::Run { sel, ui, web, port } => {
-            let plan = plan::resolve(&cfg, &sel.selection())?;
+        Cmd::Run {
+            sel,
+            ui,
+            web,
+            port,
+            no_launch,
+        } => {
+            let selection = sel.selection();
+            let plan = plan::resolve(&cfg, &selection)?;
             let ui = match ui {
                 UiKind::Auto
                     if std::io::stdout().is_terminal() && std::env::var_os("CI").is_none() =>
@@ -124,8 +147,19 @@ fn real_main(cli: Cli) -> Result<i32> {
                 other => *other,
             };
             let web = *web || ui == UiKind::Web;
+            let port_fixed = port.is_some();
             let port = port.unwrap_or(plan.settings.port);
-            tokio::runtime::Runtime::new()?.block_on(run(plan, ui, web, port))
+            let source = ConfigSource {
+                path: cfg.path.clone(),
+                selection,
+            };
+            let web = WebOptions {
+                start: web,
+                launch: web && !*no_launch,
+                port,
+                port_fixed,
+            };
+            tokio::runtime::Runtime::new()?.block_on(run(plan, source, ui, web))
         }
         Cmd::List => {
             list(&cfg)?;
@@ -141,22 +175,77 @@ fn real_main(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Validate => validate(&cfg),
+        Cmd::Edit { .. } => unreachable!(),
     }
 }
 
-async fn run(plan: Plan, ui: UiKind, web: bool, port: u16) -> Result<i32> {
+struct WebOptions {
+    /// Serve the dashboard from the start (`--web`); the TUI can also start it later with `w`.
+    start: bool,
+    launch: bool,
+    port: u16,
+    port_fixed: bool,
+}
+
+async fn run(plan: Plan, source: ConfigSource, ui: UiKind, web: WebOptions) -> Result<i32> {
     let engine = Engine::start(plan)?;
     // Subscribe before anything awaits so no early events are missed.
     let rx = engine.subscribe();
-    let web_url = if web {
-        Some(ui::web::serve(engine.clone(), port).await?)
+    let state = ui::web::AppState::run(engine.clone(), source.clone());
+    let launcher = ui::web::Launcher::new(state, web.port, web.port_fixed);
+    let web_url = if web.start {
+        let url = launcher.url().await?;
+        if web.launch {
+            ui::web::open_browser(&url);
+        }
+        Some(url)
     } else {
         None
     };
     match ui {
-        UiKind::Tui => ui::tui::run(engine, rx, web_url).await,
+        UiKind::Tui => ui::tui::run(engine, rx, web_url, launcher, Some(source)).await,
         _ => ui::plain::run(engine, rx, web_url).await,
     }
+}
+
+async fn edit(cli: &Cli, port: Option<u16>, launch: bool) -> Result<i32> {
+    let cwd = std::env::current_dir()?;
+    let path = match &cli.config {
+        Some(p) => cwd.join(p),
+        None => {
+            Config::discover(&cwd).unwrap_or_else(|_| cwd.join(procgraph::config::FILE_NAMES[0]))
+        }
+    };
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let configured = Config::load(&path)
+        .ok()
+        .and_then(|c| c.raw.settings.port)
+        .unwrap_or(plan::DEFAULT_PORT);
+    let state = ui::web::AppState::edit(ConfigSource {
+        path: path.clone(),
+        selection: Selection::default(),
+    });
+    let url = match port {
+        Some(p) => ui::web::serve(state, p).await?,
+        // The default port is often taken by a running `procgraph run --web`.
+        None => match ui::web::serve(state.clone(), configured).await {
+            Ok(url) => url,
+            Err(_) => ui::web::serve(state, 0).await?,
+        },
+    };
+    let url = format!("{url}/edit");
+    let note = if path.exists() { "" } else { " (new file)" };
+    println!(
+        "procgraph editor for {}{note}
+  {url}
+  ctrl-c to stop",
+        path.display()
+    );
+    if launch {
+        ui::web::open_browser(&url);
+    }
+    tokio::signal::ctrl_c().await?;
+    Ok(0)
 }
 
 fn list(cfg: &Config) -> Result<()> {
@@ -282,45 +371,24 @@ fn print_dot(plan: &Plan) {
 }
 
 fn validate(cfg: &Config) -> Result<i32> {
-    let mut problems = Vec::new();
-    let all = Selection {
-        all: true,
-        ..Default::default()
-    };
-    let n = match plan::resolve(cfg, &all) {
-        Ok(p) => p.tasks.len(),
-        Err(e) => bail!("{e:#}"),
-    };
-    for profile in cfg.raw.profiles.keys() {
-        let sel = Selection {
-            profile: Some(profile.clone()),
-            ..all.clone()
-        };
-        if let Err(e) = plan::resolve(cfg, &sel) {
-            problems.push(format!("profile `{profile}`: {e:#}"));
+    let (all, problems) = procgraph::validate::validate_config(cfg);
+    match all {
+        Some(plan) if problems.is_empty() => {
+            println!(
+                "✓ {} OK: {} tasks, {} targets, {} profiles",
+                cfg.path.display(),
+                plan.tasks.len(),
+                cfg.raw.targets.len(),
+                cfg.raw.profiles.len()
+            );
+            Ok(0)
         }
-    }
-    for target in cfg.raw.targets.keys() {
-        let sel = Selection {
-            names: vec![target.clone()],
-            ..Default::default()
-        };
-        if let Err(e) = plan::resolve(cfg, &sel) {
-            problems.push(format!("target `{target}`: {e:#}"));
+        None => bail!("{}", problems[0]),
+        Some(_) => {
+            for p in &problems {
+                eprintln!("✗ {p}");
+            }
+            Ok(1)
         }
-    }
-    if problems.is_empty() {
-        println!(
-            "✓ {} OK: {n} tasks, {} targets, {} profiles",
-            cfg.path.display(),
-            cfg.raw.targets.len(),
-            cfg.raw.profiles.len()
-        );
-        Ok(0)
-    } else {
-        for p in &problems {
-            eprintln!("✗ {p}");
-        }
-        Ok(1)
     }
 }

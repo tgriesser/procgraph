@@ -1,0 +1,18 @@
+# procgraph config: tasks, how they depend on each other, and named targets to run.
+# Field reference: README.md, "Config reference".
+version: 1
+
+tasks:
+  install:
+    description: Install dependencies
+    cmd: echo "installing…"
+
+  dev:
+    description: Development server
+    kind: service
+    depends_on: install
+    cmd: echo "listening on :3000"; sleep 3600
+    ready_on: listening
+
+targets:
+  default: [dev]

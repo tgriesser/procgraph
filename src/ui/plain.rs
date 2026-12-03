@@ -2,6 +2,7 @@
 
 use crate::engine::{Command, Engine, Event};
 use crate::logs::{LogLine, Stream};
+use crate::plan::Plan;
 use crate::ui::TASK_PALETTE;
 use anyhow::Result;
 use std::io::{IsTerminal, Write};
@@ -13,9 +14,10 @@ pub async fn run(
     mut rx: broadcast::Receiver<Event>,
     web_url: Option<String>,
 ) -> Result<i32> {
-    let plan = engine.plan_arc();
+    let mut plan = engine.plan();
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    let width = plan.tasks.iter().map(|t| t.name.len()).max().unwrap_or(0);
+    let name_width = |p: &Plan| p.tasks.iter().map(|t| t.name.len()).max().unwrap_or(0);
+    let mut width = name_width(&plan);
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut finished = None;
@@ -28,7 +30,15 @@ pub async fn run(
     loop {
         tokio::select! {
             ev = rx.recv() => match ev {
-                Ok(Event::Log { line }) => print_line(&line, &plan.tasks[line.task].name, width, color),
+                Ok(Event::Log { line }) => {
+                    let name = plan.tasks.get(line.task).map_or("?", |t| t.name.as_str());
+                    print_line(&line, name, width, color);
+                }
+                Ok(Event::Plan { summary }) => {
+                    plan = engine.plan();
+                    width = name_width(&plan);
+                    println!("procgraph: config reloaded ({})", summary.short());
+                }
                 Ok(Event::Run { status }) => {
                     if status.ready && !announced_ready {
                         announced_ready = true;

@@ -4,6 +4,9 @@ use crate::engine::{Command, RunStatus, TaskState, TaskStatus};
 use crate::logs::LogStore;
 use crate::plan::Plan;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::time::{Duration, Instant};
+
+const FLASH_FOR: Duration = Duration::from_secs(5);
 
 /// Everything the view needs from the engine for one frame.
 pub struct Snapshot<'a> {
@@ -25,6 +28,10 @@ pub enum Overlay {
 pub enum Action {
     Send(Command),
     ClearLogs(Option<usize>),
+    /// Re-read the config file and apply it to the run.
+    Reload,
+    /// Open the web dashboard in a browser, starting it first if needed.
+    OpenWeb,
     Quit,
 }
 
@@ -45,6 +52,8 @@ pub struct App {
     pub web_url: Option<String>,
     /// Height of the log pane at the last draw, for page scrolling.
     pub page: usize,
+    /// A transient status message for the footer, e.g. the result of a reload.
+    pub flash: Option<(String, bool, Instant)>,
 }
 
 impl App {
@@ -60,7 +69,33 @@ impl App {
             quitting: false,
             web_url,
             page: 20,
+            flash: None,
         }
+    }
+
+    /// Keeps the selection on the same task (by name) after the plan was replaced.
+    pub fn on_reload(&mut self, old: &Plan, new: &Plan) {
+        let name = self
+            .selected_task()
+            .and_then(|id| old.tasks.get(id))
+            .map(|t| t.name.clone());
+        self.order = new.display_order();
+        self.selected = name
+            .and_then(|n| new.task_by_name(&n))
+            .and_then(|t| self.order.iter().position(|&id| id == t.id))
+            .unwrap_or(0)
+            .min(self.order.len().saturating_sub(1));
+    }
+
+    pub fn flash(&mut self, msg: String, error: bool) {
+        self.flash = Some((msg, error, Instant::now()));
+    }
+
+    pub fn current_flash(&self) -> Option<(&str, bool)> {
+        self.flash
+            .as_ref()
+            .filter(|(_, _, at)| at.elapsed() < FLASH_FOR)
+            .map(|(m, e, _)| (m.as_str(), *e))
     }
 
     pub fn selected_task(&self) -> Option<usize> {
@@ -76,6 +111,9 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             return self.quit();
+        }
+        if ctrl && key.code == KeyCode::Char('r') && self.input.is_none() {
+            return Some(Action::Reload);
         }
         if let Some(input) = &mut self.input {
             match key.code {
@@ -149,6 +187,7 @@ impl App {
             KeyCode::Char('?') => self.toggle(Overlay::Help),
             KeyCode::Char('i') | KeyCode::Enter => self.toggle(Overlay::Info),
             KeyCode::Char('d') => self.toggle(Overlay::Graph),
+            KeyCode::Char('w') => return Some(Action::OpenWeb),
             _ => {}
         }
         None
