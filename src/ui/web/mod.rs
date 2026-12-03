@@ -5,6 +5,7 @@ mod config_api;
 
 use crate::engine::{Command, Engine, Event, RunStatus, TaskStatus};
 use crate::logs::LogLine;
+use crate::metrics::{History, Sample};
 use crate::plan::Plan;
 use crate::reload::ConfigSource;
 use anyhow::{Context, Result};
@@ -27,6 +28,7 @@ const ASSETS: &[(&str, &str, &str)] = &[
     ("/app.js", JS, include_str!("assets/app.js")),
     ("/app.css", CSS, include_str!("assets/app.css")),
     ("/graph.js", JS, include_str!("assets/graph.js")),
+    ("/usage.js", JS, include_str!("assets/usage.js")),
     ("/editor.js", JS, include_str!("assets/editor.js")),
     ("/editor.css", CSS, include_str!("assets/editor.css")),
     ("/config-doc.js", JS, include_str!("assets/config-doc.js")),
@@ -142,6 +144,7 @@ pub fn router(state: AppState) -> Router {
         .route("/edit", get(|| async { Html(EDITOR_HTML) }))
         .route("/api/state", get(state_handler))
         .route("/api/logs", get(all_logs))
+        .route("/api/metrics", get(metrics))
         .route("/api/tasks/{id}/logs", get(task_logs))
         .route("/api/tasks/{id}/{action}", post(task_action))
         .route("/api/shutdown", post(shutdown))
@@ -221,6 +224,10 @@ async fn state_handler(State(state): State<AppState>) -> Result<Response, Status
     .into_response())
 }
 
+async fn metrics(State(state): State<AppState>) -> Result<Json<History>, StatusCode> {
+    Ok(Json(state.engine()?.metrics().history()))
+}
+
 #[derive(Deserialize)]
 struct Tail {
     tail: Option<usize>,
@@ -294,20 +301,25 @@ async fn events(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum Hello {
+enum Outbound {
     /// Sent on connect and whenever the client fell behind and missed events.
     Snapshot {
         statuses: Vec<TaskStatus>,
         run: RunStatus,
         resync: bool,
     },
+    Metrics {
+        #[serde(flatten)]
+        sample: Sample,
+    },
 }
 
 async fn stream_events(mut socket: WebSocket, engine: Engine) {
     let mut rx = engine.subscribe();
+    let mut samples = engine.metrics().subscribe();
     let snapshot = |resync| {
         let view = engine.view();
-        serde_json::to_string(&Hello::Snapshot {
+        serde_json::to_string(&Outbound::Snapshot {
             statuses: view.statuses,
             run: view.run,
             resync,
@@ -329,6 +341,17 @@ async fn stream_events(mut socket: WebSocket, engine: Engine) {
                     Err(broadcast::error::RecvError::Lagged(_)) => snapshot(true),
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
+                if socket.send(Message::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
+            sample = samples.recv() => {
+                let sample = match sample {
+                    Ok(sample) => sample,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                let text = serde_json::to_string(&Outbound::Metrics { sample }).unwrap();
                 if socket.send(Message::Text(text.into())).await.is_err() {
                     break;
                 }

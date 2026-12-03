@@ -21,6 +21,7 @@ regex = "1.13.2"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"
 strip-ansi-escapes = "0.2.1"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 tokio = { version = "1.54.1", features = ["full"] }
 yaml_serde = "0.10.7"
 

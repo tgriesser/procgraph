@@ -41,11 +41,13 @@ pub async fn run(
         if dirty {
             let view = engine.view();
             sync_plan(&mut app, &mut plan, &view.plan);
+            let history = engine.metrics().history();
             let snap = Snapshot {
                 plan: &view.plan,
                 statuses: &view.statuses,
                 run: &view.run,
                 logs: engine.logs(),
+                metrics: Some(&history),
             };
             if let Err(e) = terminal.draw(|f| draw(f, &mut app, &snap)) {
                 break Err(e.into());
@@ -57,7 +59,7 @@ pub async fn run(
                 Some(Ok(TermEvent::Key(k))) if k.kind != KeyEventKind::Release => {
                     let view = engine.view();
                     sync_plan(&mut app, &mut plan, &view.plan);
-                    let snap = Snapshot { plan: &view.plan, statuses: &view.statuses, run: &view.run, logs: engine.logs() };
+                    let snap = Snapshot { plan: &view.plan, statuses: &view.statuses, run: &view.run, logs: engine.logs(), metrics: None };
                     match app.on_key(k, &snap) {
                         Some(Action::Send(cmd)) => engine.send(cmd),
                         Some(Action::ClearLogs(task)) => engine.logs().clear(task),

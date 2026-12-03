@@ -1,4 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use procgraph::metrics::{History, Usage};
 use procgraph::ui::tui::{Action, App, Overlay, Snapshot, draw};
 use procgraph::{Command, Config, Engine, Selection, TaskState, plan};
 use ratatui::{Terminal, backend::TestBackend};
@@ -22,6 +23,16 @@ targets:
 "#;
 
 fn render(app: &mut App, engine: &Engine, w: u16, h: u16) -> String {
+    render_with(app, engine, w, h, None)
+}
+
+fn render_with(
+    app: &mut App,
+    engine: &Engine,
+    w: u16,
+    h: u16,
+    metrics: Option<&History>,
+) -> String {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     let statuses = engine.statuses();
     let run = engine.run_status();
@@ -30,6 +41,7 @@ fn render(app: &mut App, engine: &Engine, w: u16, h: u16) -> String {
         statuses: &statuses,
         run: &run,
         logs: engine.logs(),
+        metrics,
     };
     term.draw(|f| draw(f, app, &snap)).unwrap();
     let buf = term.backend().buffer();
@@ -92,6 +104,7 @@ async fn renders_tasks_logs_and_overlays() {
             statuses: &statuses,
             run: &run,
             logs: engine.logs(),
+            metrics: None,
         };
         app.on_key(key(KeyCode::Down), &snap);
     }
@@ -108,6 +121,7 @@ async fn renders_tasks_logs_and_overlays() {
         statuses: &statuses,
         run: &run,
         logs: engine.logs(),
+        metrics: None,
     };
     assert_eq!(
         app.on_key(key(KeyCode::Char('r')), &snap),
@@ -185,4 +199,44 @@ async fn renders_tasks_logs_and_overlays() {
     tokio::time::timeout(Duration::from_secs(10), engine.wait_stopped())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn renders_resource_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let cfg = Config::from_str(YAML, base.join("procgraph.yaml"), base).unwrap();
+    let engine = Engine::start(plan::resolve(&cfg, &Selection::default()).unwrap()).unwrap();
+    let mut history = History::default();
+    let usage = |cpu, mb: u64| Some(Usage { cpu, rss: mb << 20 });
+    history.times = (1..=4).collect();
+    history.tasks.insert(
+        "server".into(),
+        [None, usage(50.0, 100), usage(100.0, 120), usage(12.0, 140)].into(),
+    );
+
+    let mut app = App::new(&engine.plan(), None);
+    let screen = render_with(&mut app, &engine, 110, 16, Some(&history));
+    println!("{screen}");
+    let row = screen.lines().find(|l| l.contains("server")).unwrap();
+    assert!(row.contains(" 12%  140M"), "{row}");
+    assert!(screen.contains("cpu 12% · mem 140M"), "{screen}");
+
+    let server = app
+        .order
+        .iter()
+        .position(|&id| engine.plan().tasks[id].name == "server")
+        .unwrap();
+    app.selected = server;
+    app.overlay = Overlay::Info;
+    let screen = render_with(&mut app, &engine, 110, 30, Some(&history));
+    println!("{screen}");
+    assert!(
+        screen.contains(" ▅█▂  12%  peak 100% · last 4.0s"),
+        "{screen}"
+    );
+    assert!(screen.contains(" ▆▇█  140M  peak 140M"), "{screen}");
+
+    engine.send(Command::ForceShutdown);
+    engine.wait_stopped().await;
 }

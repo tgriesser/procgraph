@@ -2,6 +2,7 @@ use super::app::{App, Overlay, Snapshot};
 use crate::config::Kind;
 use crate::engine::{TaskState, TaskStatus, fmt_dur};
 use crate::logs::{LogLine, Stream, now_ms};
+use crate::metrics::Usage;
 use crate::ui::{TASK_PALETTE, state_glyph};
 use ansi_to_tui::IntoText;
 use ratatui::Frame;
@@ -60,7 +61,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, snap: &Snapshot) {
         .map(|t| t.name.chars().count())
         .max()
         .unwrap_or(4);
-    let list_w = (name_w as u16 + 16).min(body.width / 2).max(20);
+    let usage_w = if snap.metrics.is_some() { USAGE_W } else { 0 };
+    let list_w = (name_w as u16 + 16 + usage_w).min(body.width / 2).max(20);
     let [left, right] =
         Layout::horizontal([Constraint::Length(list_w), Constraint::Min(10)]).areas(body);
     draw_tasks(frame, left, app, snap, name_w);
@@ -93,6 +95,24 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
     left.push(Span::from(format!("  {ready}/{} ok", snap.statuses.len())).dark_gray());
     if failed > 0 {
         left.push(Span::from(format!("  {failed} failed")).red().bold());
+    }
+    if let Some(h) = snap.metrics {
+        let total =
+            plan.tasks
+                .iter()
+                .filter_map(|t| h.latest(&t.name))
+                .fold(Usage::default(), |a, u| Usage {
+                    cpu: a.cpu + u.cpu,
+                    rss: a.rss + u.rss,
+                });
+        left.push(
+            Span::from(format!(
+                "  cpu {} · mem {}",
+                fmt_cpu(total.cpu),
+                fmt_bytes(total.rss)
+            ))
+            .dark_gray(),
+        );
     }
 
     let mut right = Vec::new();
@@ -136,6 +156,13 @@ fn draw_tasks(frame: &mut Frame, area: Rect, app: &App, snap: &Snapshot, name_w:
                 ),
                 Span::from(format!("{:<name_w$}", spec.name)),
             ];
+            if let Some(h) = snap.metrics {
+                let text = match h.latest(&spec.name) {
+                    Some(u) => format!(" {:>4} {:>5}", fmt_cpu(u.cpu), fmt_bytes(u.rss)),
+                    None => " ".repeat(USAGE_W as usize),
+                };
+                spans.push(Span::styled(text, Style::new().fg(Color::Gray)));
+            }
             let detail = match st.state {
                 TaskState::Running | TaskState::Ready => elapsed(st).unwrap_or_default(),
                 TaskState::Succeeded | TaskState::Failed => elapsed(st).unwrap_or_default(),
@@ -436,6 +463,35 @@ fn draw_info(frame: &mut Frame, app: &App, snap: &Snapshot) {
         "runs",
         format!("{} (restarts {})", st.runs, st.restarts),
     ));
+    let inner = popup(frame, &t.name, 80, 80);
+    if let Some(series) = snap.metrics.and_then(|h| h.tasks.get(&t.name)) {
+        let width = (inner.width as usize).saturating_sub(40).clamp(10, 120);
+        let recent: Vec<Option<Usage>> = series.iter().rev().take(width).rev().copied().collect();
+        let cpu: Vec<Option<f64>> = recent.iter().map(|u| u.map(|u| u.cpu as f64)).collect();
+        let rss: Vec<Option<f64>> = recent.iter().map(|u| u.map(|u| u.rss as f64)).collect();
+        let peak = |v: &[Option<f64>]| v.iter().flatten().copied().fold(0.0, f64::max);
+        let (cpu_peak, rss_peak) = (peak(&cpu), peak(&rss));
+        let now = recent.last().copied().flatten();
+        let window = fmt_dur(Duration::from_secs(recent.len() as u64));
+        lines.push(Line::from(vec![
+            Span::from(format!("{:>12}  ", "cpu")).dark_gray(),
+            Span::from(sparkline(&cpu, cpu_peak.max(100.0))).yellow(),
+            Span::from(format!(
+                "  {}  peak {} · last {window}",
+                now.map_or("—".into(), |u| fmt_cpu(u.cpu)),
+                fmt_cpu(cpu_peak as f32)
+            )),
+        ]));
+        lines.push(Line::from(vec![
+            Span::from(format!("{:>12}  ", "memory")).dark_gray(),
+            Span::from(sparkline(&rss, rss_peak)).cyan(),
+            Span::from(format!(
+                "  {}  peak {}",
+                now.map_or("—".into(), |u| fmt_bytes(u.rss)),
+                fmt_bytes(rss_peak as u64)
+            )),
+        ]));
+    }
     lines.push(Line::from(""));
     lines.push(Line::from(" command").bold());
     if t.cmd.trim().is_empty() {
@@ -454,8 +510,41 @@ fn draw_info(frame: &mut Frame, app: &App, snap: &Snapshot) {
             ]));
         }
     }
-    let inner = popup(frame, &t.name, 80, 80);
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+/// Width of the cpu/memory columns in the task list.
+const USAGE_W: u16 = 11;
+
+fn fmt_cpu(cpu: f32) -> String {
+    format!("{cpu:.0}%")
+}
+
+fn fmt_bytes(b: u64) -> String {
+    const MB: u64 = 1 << 20;
+    const GB: u64 = 1 << 30;
+    if b >= 10 * GB {
+        format!("{}G", b / GB)
+    } else if b >= GB {
+        format!("{:.1}G", b as f64 / GB as f64)
+    } else if b >= MB {
+        format!("{}M", b / MB)
+    } else {
+        format!("{}K", b >> 10)
+    }
+}
+
+/// One block character per sample, scaled to `max`; gaps (no process) are blank.
+fn sparkline(values: &[Option<f64>], max: f64) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    values
+        .iter()
+        .map(|v| match v {
+            None => ' ',
+            Some(_) if max <= 0.0 => BARS[0],
+            Some(v) => BARS[((v / max) * 7.0).round().clamp(0.0, 7.0) as usize],
+        })
+        .collect()
 }
 
 fn draw_graph(frame: &mut Frame, app: &App, snap: &Snapshot) {
