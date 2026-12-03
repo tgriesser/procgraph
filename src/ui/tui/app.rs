@@ -2,6 +2,7 @@
 
 use crate::engine::{Command, RunStatus, TaskState, TaskStatus};
 use crate::logs::LogStore;
+use crate::metrics::History;
 use crate::plan::Plan;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::{Duration, Instant};
@@ -14,6 +15,8 @@ pub struct Snapshot<'a> {
     pub statuses: &'a [TaskStatus],
     pub run: &'a RunStatus,
     pub logs: &'a LogStore,
+    /// CPU and memory history; `None` hides the usage columns.
+    pub metrics: Option<&'a History>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

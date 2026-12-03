@@ -92,6 +92,26 @@ async fn rest_and_websocket() {
     assert_eq!(state["plan"]["tasks"][api]["name"], "api");
     assert_eq!(state["statuses"][api]["state"], "ready");
 
+    // The socket streams a usage sample per second, and /api/metrics has the history.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let ev = next_json(&mut ws).await;
+            if ev["type"] == "metrics" && ev["tasks"]["api"]["rss"].as_u64() > Some(0) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("no metrics sample for api");
+    let (code, body) = http(&addr, "GET", "/api/metrics").await;
+    assert_eq!(code, 200);
+    let history: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(history["interval_ms"], 1000);
+    assert_eq!(
+        history["times"].as_array().unwrap().len(),
+        history["tasks"]["api"].as_array().unwrap().len()
+    );
+
     let (code, body) = http(&addr, "GET", &format!("/api/tasks/{api}/logs?tail=50")).await;
     assert_eq!(code, 200);
     assert!(body.contains("listening on :3000"), "{body}");

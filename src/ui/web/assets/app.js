@@ -1,4 +1,5 @@
 import { drawGraph } from '/graph.js';
+import { drawUsage, fmtBytes, fmtCpu } from '/usage.js';
 
 const $ = (sel) => document.querySelector(sel);
 const MAX_LINES = 5000;
@@ -19,6 +20,8 @@ const state = {
   follow: true,
   filter: '',
   everConnected: false,
+  /** CPU/memory history from /api/metrics, extended by `metrics` events. */
+  metrics: null,
   /** Set while a reloaded plan is being fetched; task ids in events may not match yet. */
   reloading: false,
 };
@@ -267,6 +270,8 @@ function renderHead() {
   pill.dataset.state = st.state;
   const meta = [t.kind];
   if (st.pid) meta.push(`pid ${st.pid}`);
+  const u = latestUsage(t.name);
+  if (u) meta.push(`${fmtCpu(u.cpu)} CPU · ${fmtBytes(u.rss)}`);
   const e = elapsed(st);
   if (e) meta.push(e);
   if (st.runs > 1) meta.push(`run ${st.runs}`);
@@ -494,6 +499,58 @@ function renderGraph() {
   });
 }
 
+// ---------- resources ----------
+
+function latestUsage(name) {
+  const s = state.metrics?.tasks[name];
+  return s ? s[s.length - 1] : null;
+}
+
+/** Mirrors the server's History::push so the live stream extends the fetched history. */
+function pushSample(ev) {
+  const m = state.metrics;
+  if (!m) return;
+  if (m.times.length >= m.capacity) {
+    m.times.shift();
+    for (const s of Object.values(m.tasks)) s.shift();
+  }
+  m.times.push(ev.t);
+  for (const name of Object.keys(ev.tasks)) {
+    if (!m.tasks[name]) m.tasks[name] = new Array(m.times.length - 1).fill(null);
+  }
+  for (const [name, s] of Object.entries(m.tasks)) {
+    s.push(ev.tasks[name] || null);
+    if (s.every((u) => u === null)) delete m.tasks[name];
+  }
+}
+
+async function loadMetrics() {
+  state.metrics = await api('/api/metrics');
+  if (state.selected !== 'all') renderHead();
+  if (state.tab === 'resources') renderResources();
+}
+
+function renderResources() {
+  const pane = $('#tab-resources');
+  if (!state.metrics) {
+    pane.textContent = '';
+    return;
+  }
+  const ids = state.selected === 'all' ? state.plan.layers.flat() : [state.selected];
+  const tasks = ids
+    .map((id) => {
+      const { name } = state.plan.tasks[id];
+      return { name, color: TASK_COLORS[id % TASK_COLORS.length], samples: state.metrics.tasks[name] };
+    })
+    .filter((t) => t.samples);
+  drawUsage(pane, {
+    history: state.metrics,
+    tasks,
+    total: state.selected === 'all',
+    onSelect: (name) => select(state.plan.tasks.find((t) => t.name === name).id),
+  });
+}
+
 // ---------- selection & tabs ----------
 
 function select(id) {
@@ -507,6 +564,7 @@ function select(id) {
   renderHead();
   if (state.tab === 'details') renderDetails();
   if (state.tab === 'graph') renderGraph();
+  if (state.tab === 'resources') renderResources();
   state.lines = [];
   $('#log').textContent = '';
   loadLogs();
@@ -515,10 +573,11 @@ function select(id) {
 function setTab(tab) {
   state.tab = tab;
   for (const b of document.querySelectorAll('[role="tab"]')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
-  for (const name of ['logs', 'details', 'graph']) $(`#tab-${name}`).hidden = name !== tab;
+  for (const name of ['logs', 'details', 'graph', 'resources']) $(`#tab-${name}`).hidden = name !== tab;
   $('#log-tools').style.visibility = tab === 'logs' ? 'visible' : 'hidden';
   if (tab === 'details') renderDetails();
   if (tab === 'graph') renderGraph();
+  if (tab === 'resources') renderResources();
   if (tab === 'logs') renderLogs();
 }
 
@@ -546,7 +605,10 @@ function onEvent(ev) {
       renderCounts();
       renderHead();
       renderBanner();
-      if (ev.resync || state.everConnected) loadLogs();
+      if (ev.resync || state.everConnected) {
+        loadLogs();
+        loadMetrics().catch(console.error);
+      }
       state.everConnected = true;
       break;
     case 'task':
@@ -567,6 +629,11 @@ function onEvent(ev) {
       break;
     case 'plan':
       reloadPlan(ev.summary).catch(console.error);
+      break;
+    case 'metrics':
+      pushSample(ev);
+      if (state.selected !== 'all') renderHead();
+      if (state.tab === 'resources') renderResources();
       break;
   }
 }
@@ -591,6 +658,7 @@ async function reloadPlan(summary) {
   renderBanner();
   if (state.tab === 'details') renderDetails();
   if (state.tab === 'graph') renderGraph();
+  if (state.tab === 'resources') renderResources();
   state.lines = [];
   $('#log').textContent = '';
   await loadLogs();
@@ -661,7 +729,9 @@ function wire() {
     else if (e.key === '1') setTab('logs');
     else if (e.key === '2') setTab('details');
     else if (e.key === '3') setTab('graph');
+    else if (e.key === '4') setTab('resources');
   });
+  window.addEventListener('resize', () => { if (state.tab === 'resources') renderResources(); });
 }
 
 async function init() {
@@ -677,6 +747,7 @@ async function init() {
   renderTasks();
   renderHead();
   connect();
+  loadMetrics().catch(console.error);
   await loadLogs();
   setInterval(tick, 1000);
 }

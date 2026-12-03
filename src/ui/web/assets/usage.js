@@ -1,0 +1,291 @@
+// CPU / memory time-series charts for the dashboard's Resources tab.
+
+const NS = 'http://www.w3.org/2000/svg';
+const HEIGHT = 180;
+const MIN_SPAN = 60_000;
+const LABEL_MAX = 4;
+/** Smallest CPU scale, so an idle task's jitter doesn't fill the chart. */
+const CPU_FLOOR = 5;
+
+function svg(tag, attrs = {}) {
+  const node = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  return node;
+}
+
+function div(cls, text) {
+  const node = document.createElement('div');
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+export function fmtCpu(v) {
+  return `${v < 10 && v > 0 ? v.toFixed(1) : Math.round(v)}%`;
+}
+
+export function fmtBytes(b) {
+  const MB = 1 << 20;
+  const GB = 1 << 30;
+  if (b >= 10 * GB) return `${Math.round(b / GB)}G`;
+  if (b >= GB) return `${(b / GB).toFixed(1)}G`;
+  if (b >= MB) return `${Math.round(b / MB)}M`;
+  return `${Math.round(b / 1024)}K`;
+}
+
+function fmtAgo(ms) {
+  if (ms === 0) return 'now';
+  const s = Math.round(ms / 1000);
+  return s < 60 ? `-${s}s` : `-${Math.round(s / 60)}m`;
+}
+
+/** A round step so that `peak` fits in about four gridlines. */
+function niceStep(raw) {
+  const pow = 10 ** Math.floor(Math.log10(raw));
+  return [1, 2, 2.5, 5, 10].map((m) => m * pow).find((s) => s >= raw);
+}
+
+function yScale(peak, kind) {
+  if (kind === 'cpu') {
+    const top = Math.max(peak, CPU_FLOOR);
+    const step = niceStep(top / 4);
+    return { step, max: step * Math.ceil(top / step) };
+  }
+  const unit = peak >= 1 << 30 ? 1 << 30 : 1 << 20;
+  const step = niceStep(Math.max(peak / unit, 1) / 4) * unit;
+  return { step, max: step * Math.max(1, Math.ceil(peak / step)) };
+}
+
+/**
+ * Draws one chart into `card`.
+ * `series`: [{ name, color, values: (number|null)[], dashed? }] aligned with `times`.
+ */
+function chart(card, { kind, times, intervalMs, series, hover }) {
+  const fmt = kind === 'cpu' ? fmtCpu : fmtBytes;
+  const labeled = series.length > 1 && series.length <= LABEL_MAX;
+  const width = Math.max(280, card.clientWidth);
+  const m = { top: 10, right: labeled ? 96 : 14, bottom: 22, left: 46 };
+  const w = width - m.left - m.right;
+  const h = HEIGHT - m.top - m.bottom;
+
+  const end = times[times.length - 1];
+  const start = Math.min(times[0], end - MIN_SPAN);
+  const x = (t) => m.left + ((t - start) / (end - start)) * w;
+  let peak = 0;
+  for (const s of series) for (const v of s.values) if (v !== null && v > peak) peak = v;
+  const { step, max } = yScale(peak, kind);
+  const y = (v) => m.top + h - (v / max) * h;
+
+  const root = svg('svg', { width, height: HEIGHT, viewBox: `0 0 ${width} ${HEIGHT}`, role: 'img' });
+  root.setAttribute('aria-label', `${kind === 'cpu' ? 'CPU' : 'Memory'} over time`);
+
+  for (let v = 0; v <= max + step / 2; v += step) {
+    root.append(svg('line', { class: v === 0 ? 'axis' : 'grid', x1: m.left, x2: m.left + w, y1: y(v), y2: y(v) }));
+    const label = svg('text', { class: 'tick', x: m.left - 8, y: y(v) + 4, 'text-anchor': 'end' });
+    label.textContent = fmt(v);
+    root.append(label);
+  }
+  const span = end - start;
+  const tStep = [10, 30, 60, 120, 300].map((s) => s * 1000).find((s) => span / s <= 6) || 600_000;
+  for (let ago = 0; ago <= span; ago += tStep) {
+    const label = svg('text', { class: 'tick', x: x(end - ago), y: HEIGHT - 6, 'text-anchor': ago === 0 ? 'end' : 'middle' });
+    label.textContent = fmtAgo(ago);
+    root.append(label);
+  }
+
+  const gap = intervalMs * 2.5;
+  const paths = new Map();
+  const ends = [];
+  for (const s of series) {
+    let d = '';
+    let prev = null;
+    s.values.forEach((v, i) => {
+      if (v === null) { prev = null; return; }
+      const cmd = prev === null || times[i] - times[prev] > gap ? 'M' : 'L';
+      d += `${cmd}${x(times[i]).toFixed(1)},${y(v).toFixed(1)}`;
+      prev = i;
+    });
+    if (series.length === 1 && d) {
+      const fill = svg('path', { class: 'area', d: areaPath(s.values, times, x, y, gap), fill: s.color });
+      root.append(fill);
+    }
+    const path = svg('path', { class: `line${s.dashed ? ' dashed' : ''}`, d, stroke: s.color });
+    paths.set(s.name, path);
+    root.append(path);
+    const last = s.values[s.values.length - 1];
+    if (labeled && last !== null) ends.push({ s, y: y(last) });
+  }
+  // Direct labels at the right edge, nudged apart so they don't overlap.
+  ends.sort((a, b) => a.y - b.y);
+  for (let i = 1; i < ends.length; i++) ends[i].y = Math.max(ends[i].y, ends[i - 1].y + 13);
+  for (const e of ends) {
+    const label = svg('text', { class: 'end-label', x: m.left + w + 8, y: Math.min(e.y, m.top + h) + 4 });
+    label.textContent = e.s.name;
+    root.append(label);
+  }
+
+  const cross = svg('line', { class: 'cross', y1: m.top, y2: m.top + h, visibility: 'hidden' });
+  const dots = svg('g', { visibility: 'hidden' });
+  root.append(cross, dots);
+  const tip = div('tip');
+  tip.hidden = true;
+
+  const show = (clientX) => {
+    const rect = root.getBoundingClientRect();
+    const t = start + ((clientX - rect.left - m.left) / w) * (end - start);
+    let i = 0;
+    for (let j = 1; j < times.length; j++) if (Math.abs(times[j] - t) < Math.abs(times[i] - t)) i = j;
+    const rows = series.filter((s) => s.values[i] !== null).sort((a, b) => b.values[i] - a.values[i]);
+    if (!rows.length) { hide(); return; }
+    const px = x(times[i]);
+    cross.setAttribute('x1', px);
+    cross.setAttribute('x2', px);
+    cross.setAttribute('visibility', 'visible');
+    dots.textContent = '';
+    for (const s of rows) dots.append(svg('circle', { class: 'dot', cx: px, cy: y(s.values[i]), r: 4, fill: s.color }));
+    dots.setAttribute('visibility', 'visible');
+    tip.textContent = '';
+    tip.append(div('tip-time', new Date(times[i]).toTimeString().slice(0, 8)));
+    for (const s of rows.slice(0, 10)) {
+      const row = div('tip-row');
+      const sw = div('sw');
+      sw.style.background = s.color;
+      row.append(sw, div('tip-name', s.name), div('tip-val', fmt(s.values[i])));
+      tip.append(row);
+    }
+    if (rows.length > 10) tip.append(div('tip-more', `+${rows.length - 10} more`));
+    tip.hidden = false;
+    const left = px + 12 + tip.offsetWidth > width ? px - 12 - tip.offsetWidth : px + 12;
+    tip.style.left = `${left}px`;
+    hover.x = clientX;
+  };
+  const hide = () => {
+    cross.setAttribute('visibility', 'hidden');
+    dots.setAttribute('visibility', 'hidden');
+    tip.hidden = true;
+  };
+  const hit = svg('rect', { class: 'hit', x: m.left, y: m.top, width: w, height: h });
+  hit.addEventListener('pointermove', (e) => show(e.clientX));
+  hit.addEventListener('pointerleave', () => { hover.x = null; hide(); });
+  root.append(hit);
+
+  const plot = div('plot');
+  plot.append(root, tip);
+  return { plot, paths, show: () => hover.x !== null && show(hover.x) };
+}
+
+function areaPath(values, times, x, y, gap) {
+  let d = '';
+  let run = [];
+  const flush = () => {
+    if (run.length) {
+      d += `M${x(times[run[0]])},${y(0)}`;
+      for (const i of run) d += `L${x(times[i]).toFixed(1)},${y(values[i]).toFixed(1)}`;
+      d += `L${x(times[run[run.length - 1]])},${y(0)}Z`;
+    }
+    run = [];
+  };
+  values.forEach((v, i) => {
+    if (v === null || (run.length && times[i] - times[run[run.length - 1]] > gap)) flush();
+    if (v !== null) run.push(i);
+  });
+  flush();
+  return d;
+}
+
+function stats(values) {
+  const vs = values.filter((v) => v !== null);
+  if (!vs.length) return null;
+  return { now: values[values.length - 1], peak: Math.max(...vs), avg: vs.reduce((a, b) => a + b, 0) / vs.length };
+}
+
+/** Hover position survives the once-a-second redraws. */
+const hovers = { cpu: { x: null }, rss: { x: null } };
+let focused = null;
+
+/**
+ * Renders the Resources pane.
+ * `tasks`: [{ name, color, samples: ({cpu, rss}|null)[] }] aligned with `history.times`.
+ * `total`: whether to add a Total line and a legend (the all-tasks view).
+ */
+export function drawUsage(pane, { history, tasks, total, onSelect }) {
+  pane.textContent = '';
+  const { times } = history;
+  if (times.length < 2 || !tasks.length) {
+    pane.append(div('usage-empty', times.length < 2 ? 'Collecting samples…' : 'No running processes to measure.'));
+    return;
+  }
+  const series = (key) => {
+    const out = tasks.map((t) => ({ name: t.name, color: t.color, values: t.samples.map((u) => (u ? u[key] : null)) }));
+    if (total && tasks.length > 1) {
+      const sum = times.map((_, i) => {
+        let any = false;
+        let acc = 0;
+        for (const t of tasks) if (t.samples[i]) { any = true; acc += t.samples[i][key]; }
+        return any ? acc : null;
+      });
+      out.unshift({ name: 'Total', color: 'var(--text)', values: sum, dashed: true });
+    }
+    return out;
+  };
+  const charts = [];
+  for (const [key, title, fmt] of [['cpu', 'CPU', fmtCpu], ['rss', 'Memory (RSS)', fmtBytes]]) {
+    const data = series(key);
+    const card = div('usage-card');
+    pane.append(card);
+    const head = div('usage-head');
+    head.append(div('usage-title', title));
+    const st = stats(data[0].values);
+    if (st) {
+      const what = total && tasks.length > 1 ? 'total ' : '';
+      head.append(div('usage-stats', `${what}now ${st.now === null ? '—' : fmt(st.now)} · peak ${fmt(st.peak)} · avg ${fmt(st.avg)}`));
+    }
+    card.append(head);
+    const c = chart(card, { kind: key, times, intervalMs: history.interval_ms, series: data, hover: hovers[key] });
+    card.append(c.plot);
+    charts.push(c);
+    c.show();
+  }
+  if (!total) {
+    pane.append(div('usage-note', 'CPU is a percentage of one core, summed over the task and every process it started.'));
+    return;
+  }
+
+  const legend = document.createElement('table');
+  legend.className = 'usage-legend';
+  legend.innerHTML = '<thead><tr><th>Task</th><th>CPU</th><th>Peak CPU</th><th>Memory</th><th>Peak memory</th></tr></thead>';
+  const body = document.createElement('tbody');
+  const rows = tasks
+    .map((t) => ({ t, cpu: stats(t.samples.map((u) => u && u.cpu)), rss: stats(t.samples.map((u) => u && u.rss)) }))
+    .sort((a, b) => (b.rss?.now ?? -1) - (a.rss?.now ?? -1));
+  const setFocus = (name) => {
+    focused = name;
+    for (const c of charts) for (const [n, p] of c.paths) p.classList.toggle('dim', name !== null && n !== name);
+  };
+  for (const { t, cpu, rss } of rows) {
+    const tr = document.createElement('tr');
+    const name = document.createElement('td');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'link';
+    const sw = div('sw');
+    sw.style.background = t.color;
+    btn.append(sw, t.name);
+    btn.addEventListener('click', () => onSelect(t.name));
+    name.append(btn);
+    tr.append(name);
+    const cell = (v, f) => {
+      const td = document.createElement('td');
+      td.textContent = v === null || v === undefined ? '—' : f(v);
+      return td;
+    };
+    tr.append(cell(cpu?.now, fmtCpu), cell(cpu?.peak, fmtCpu), cell(rss?.now, fmtBytes), cell(rss?.peak, fmtBytes));
+    tr.addEventListener('pointerenter', () => setFocus(t.name));
+    tr.addEventListener('pointerleave', () => setFocus(null));
+    body.append(tr);
+  }
+  legend.append(body);
+  pane.append(legend);
+  if (focused && tasks.some((t) => t.name === focused)) setFocus(focused);
+  pane.append(div('usage-note', 'CPU is a percentage of one core, summed over each task and every process it started. Hover a row to pick out its lines.'));
+}

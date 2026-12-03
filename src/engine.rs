@@ -3,6 +3,7 @@
 
 use crate::config::{Kind, RestartPolicy};
 use crate::logs::{LogLine, LogStore, Stream, now_ms, strip_ansi};
+use crate::metrics::Metrics;
 use crate::plan::Plan;
 use crate::watch;
 use anyhow::Result;
@@ -169,6 +170,7 @@ struct Shared {
     logs: LogStore,
     view: RwLock<View>,
     events: broadcast::Sender<Event>,
+    metrics: Arc<Metrics>,
 }
 
 enum Control {
@@ -200,6 +202,7 @@ impl Engine {
                 run: RunStatus::default(),
             }),
             events,
+            metrics: Arc::default(),
         });
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
@@ -238,6 +241,24 @@ impl Engine {
     }
     pub fn logs(&self) -> &LogStore {
         &self.shared.logs
+    }
+    /// CPU and memory per task. Sampling starts on the first call, so a run nobody is
+    /// watching doesn't pay for it.
+    pub fn metrics(&self) -> &Metrics {
+        let weak = Arc::downgrade(&self.shared);
+        self.shared.metrics.start(Box::new(move || {
+            let shared = weak.upgrade()?;
+            let view = shared.view.read().unwrap();
+            Some(
+                view.plan
+                    .tasks
+                    .iter()
+                    .zip(&view.statuses)
+                    .map(|(t, s)| (t.name.clone(), s.pid))
+                    .collect(),
+            )
+        }));
+        &self.shared.metrics
     }
     pub fn statuses(&self) -> Vec<TaskStatus> {
         self.shared.view.read().unwrap().statuses.clone()

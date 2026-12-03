@@ -253,7 +253,7 @@ Ctrl-C, `q`, **Stop all** in the dashboard, and SIGTERM all shut down the same w
 | `R` | Restart the task and everything that depends on it. |
 | `s` | Stop or start the task. |
 | `c` | Clear the visible logs. |
-| `i` / `enter` | Task details: command, env, dependencies, watch globs. |
+| `i` / `enter` | Task details: command, env, dependencies, watch globs, and CPU/memory sparklines. |
 | `d` | Dependency graph. |
 | `w` | Open the web dashboard in a browser. Starts it first if the run didn't use `--web`. |
 | `^r` | Reload the config file and apply the changes to this run. |
@@ -267,8 +267,17 @@ Ctrl-C, `q`, **Stop all** in the dashboard, and SIGTERM all shut down the same w
 - Restart, restart with dependents, and stop/start buttons.
 - A details tab (resolved command, env, dependencies, watch globs).
 - A graph tab that draws the DAG colored by state.
+- A resources tab that charts CPU and memory over the last 10 minutes: every task plus the total
+  under **All output**, or just the selected task.
 
-Keys: `j/k` select, `a` all output, `/` search, `r` restart, `1/2/3` switch tabs.
+Keys: `j/k` select, `a` all output, `/` search, `r` restart, `1/2/3/4` switch tabs.
+
+**Resource usage** is sampled once a second for each task's whole process tree: the task's
+process plus everything it started, found by following parent pids. CPU is a percentage of
+one core, so a task that keeps two cores busy shows 200%. Memory is resident memory (RSS).
+The TUI shows both next to each task, with totals in the header. Sampling starts when a UI
+first asks for it: right away in the TUI, and when the dashboard is first opened otherwise.
+A process that daemonizes (detaches and is reparented to init) is no longer counted.
 
 **Config editor** (`procgraph edit`, or **Edit config** in the dashboard) edits the YAML file:
 
@@ -303,10 +312,12 @@ config that runs commands.
 GET  /api/state                    plan + statuses + run status
 GET  /api/logs?tail=N              interleaved logs
 GET  /api/tasks/{id}/logs?tail=N
+GET  /api/metrics                  CPU/memory history: {interval_ms, capacity, times,
+                                   tasks: {name: [{cpu, rss} | null, ...]}}
 POST /api/tasks/{id}/{start|stop|restart|restart-tree|clear-logs}
 POST /api/shutdown
 POST /api/reload                   re-read the config file and apply it
-GET  /api/events                   WebSocket: snapshot, then task/log/run/plan events;
+GET  /api/events                   WebSocket: snapshot, then task/log/run/plan/metrics events;
                                    also accepts {"action":"restart","task":3}
 GET  /api/config                   {path, exists, text, version, live, selection, profile}
 POST /api/config/validate          {text, target?, profile?} -> {ok, errors, plan, ...}
