@@ -236,14 +236,31 @@ struct Tail {
     tail: Option<usize>,
 }
 
+#[derive(Deserialize)]
+struct AllTail {
+    tail: Option<usize>,
+    /// Comma-separated task ids whose lines are left out, so the tail is filled with the rest.
+    exclude: Option<String>,
+}
+
 async fn all_logs(
     State(state): State<AppState>,
-    Query(q): Query<Tail>,
+    Query(q): Query<AllTail>,
 ) -> Result<Json<Vec<LogLine>>, StatusCode> {
     let engine = state.engine()?;
-    Ok(Json(
-        engine.logs().tail(None, q.tail.unwrap_or(DEFAULT_TAIL)),
-    ))
+    let n = q.tail.unwrap_or(DEFAULT_TAIL);
+    let exclude: Vec<usize> = q
+        .exclude
+        .as_deref()
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    if exclude.is_empty() {
+        return Ok(Json(engine.logs().tail(None, n)));
+    }
+    let keep = |l: &LogLine| !exclude.contains(&l.task);
+    Ok(Json(engine.logs().window(None, n, 0, &keep).0))
 }
 
 async fn task_logs(

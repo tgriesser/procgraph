@@ -10,6 +10,7 @@ const LABELS = { succeeded: 'done' };
 const SIDE_DEFAULT = 280;
 const SIDE_MIN = 180;
 const SIDE_KEY = 'procgraph.sidebar-width';
+const HIDDEN_KEY = 'procgraph.hidden-tasks';
 
 const state = {
   plan: null,
@@ -22,6 +23,8 @@ const state = {
   search: '',
   follow: true,
   filter: '',
+  /** Names of tasks left out of All output; by name so the choice survives config reloads. */
+  hidden: new Set(),
   everConnected: false,
   /** CPU/memory history from /api/metrics, extended by `metrics` events. */
   metrics: null,
@@ -381,6 +384,7 @@ function renderEmpty(empty) {
   const st = sel === 'all' ? null : state.statuses[sel];
   e.textContent = state.search
     ? 'No matching lines.'
+    : !st && hiddenIds().length === state.plan.tasks.length ? 'Every task is hidden from All output.'
     : st && st.state === 'waiting' ? 'Waiting for dependencies…'
     : st && st.state === 'skipped' ? `Skipped: ${st.message || ''}`
     : st && st.state === 'idle' ? 'Not started. This task runs on demand.'
@@ -418,18 +422,22 @@ function scrollToBottom() {
   pane.scrollTop = pane.scrollHeight;
 }
 
+let logsGen = 0;
+
 async function loadLogs() {
   const sel = state.selected;
+  const gen = ++logsGen;
   state.pending = [];
-  const url = sel === 'all' ? `/api/logs?tail=${TAIL}` : `/api/tasks/${sel}/logs?tail=${TAIL}`;
+  let url = sel === 'all' ? `/api/logs?tail=${TAIL}` : `/api/tasks/${sel}/logs?tail=${TAIL}`;
+  if (sel === 'all' && state.hidden.size) url += `&exclude=${hiddenIds().join(',')}`;
   let lines;
   try {
     lines = await api(url);
   } catch (e) {
-    state.pending = null;
+    if (gen === logsGen) state.pending = null;
     return;
   }
-  if (sel !== state.selected) return;
+  if (gen !== logsGen) return;
   const queued = state.pending || [];
   state.pending = null;
   const last = lines.length ? lines[lines.length - 1].seq : 0;
@@ -438,12 +446,76 @@ async function loadLogs() {
 }
 
 function onLog(line) {
-  if (state.selected !== 'all' && line.task !== state.selected) return;
+  if (state.selected === 'all' ? isHidden(line.task) : line.task !== state.selected) return;
   if (state.pending) { state.pending.push(line); return; }
   state.lines.push(line);
   if (state.lines.length > MAX_LINES * 2) state.lines.splice(0, state.lines.length - MAX_LINES);
   appendQueue.push(line);
   scheduleFlush();
+}
+
+// ---------- All output task filter ----------
+
+function isHidden(id) {
+  return state.hidden.has(state.plan.tasks[id]?.name);
+}
+
+function hiddenIds() {
+  return state.plan.tasks.filter((t) => state.hidden.has(t.name)).map((t) => t.id);
+}
+
+function loadHidden() {
+  try {
+    const names = JSON.parse(localStorage.getItem(HIDDEN_KEY));
+    if (Array.isArray(names)) state.hidden = new Set(names.filter((n) => typeof n === 'string'));
+  } catch {}
+}
+
+function setHidden(names, hide) {
+  for (const n of names) {
+    if (hide) state.hidden.add(n);
+    else state.hidden.delete(n);
+  }
+  try { localStorage.setItem(HIDDEN_KEY, JSON.stringify([...state.hidden])); } catch {}
+  renderStreams();
+  if (state.selected === 'all') loadLogs();
+}
+
+function renderStreams() {
+  $('#streams').hidden = state.selected !== 'all';
+  const n = hiddenIds().length;
+  const btn = $('#streams-btn');
+  btn.textContent = n ? `Tasks · ${n} hidden` : 'Tasks';
+  btn.toggleAttribute('data-active', n > 0);
+  for (const box of $('#streams-pop').querySelectorAll('input')) box.checked = !state.hidden.has(box.value);
+}
+
+function openStreams() {
+  const all = state.plan.tasks.map((t) => t.name);
+  const rows = state.plan.layers.flat().map((id) => {
+    const { name } = state.plan.tasks[id];
+    return el(
+      'label',
+      { style: `--c:${TASK_COLORS[id % TASK_COLORS.length]}` },
+      el('input', { type: 'checkbox', value: name, onchange: (e) => setHidden([name], !e.target.checked) }),
+      name,
+    );
+  });
+  const foot = el(
+    'div',
+    { class: 'menu-foot' },
+    el('button', { class: 'btn ghost', type: 'button', onclick: () => setHidden(all, false) }, 'Show all'),
+    el('button', { class: 'btn ghost', type: 'button', onclick: () => setHidden(all, true) }, 'Hide all'),
+  );
+  $('#streams-pop').replaceChildren(...rows, foot);
+  $('#streams-pop').hidden = false;
+  $('#streams-btn').setAttribute('aria-expanded', 'true');
+  renderStreams();
+}
+
+function closeStreams() {
+  $('#streams-pop').hidden = true;
+  $('#streams-btn').setAttribute('aria-expanded', 'false');
 }
 
 // ---------- details ----------
@@ -610,6 +682,8 @@ function select(id) {
   $('#follow').checked = true;
   renderSelection();
   renderHead();
+  closeStreams();
+  renderStreams();
   if (state.tab === 'details') renderDetails();
   if (state.tab === 'graph') renderGraph();
   if (state.tab === 'resources') renderResources();
@@ -623,6 +697,7 @@ function setTab(tab) {
   for (const b of document.querySelectorAll('[role="tab"]')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
   for (const name of ['logs', 'details', 'graph', 'resources']) $(`#tab-${name}`).hidden = name !== tab;
   $('#log-tools').style.visibility = tab === 'logs' ? 'visible' : 'hidden';
+  closeStreams();
   if (tab === 'details') renderDetails();
   if (tab === 'graph') renderGraph();
   if (tab === 'resources') renderResources();
@@ -704,6 +779,8 @@ async function reloadPlan(summary) {
   renderTasks();
   renderHead();
   renderBanner();
+  closeStreams();
+  renderStreams();
   if (state.tab === 'details') renderDetails();
   if (state.tab === 'graph') renderGraph();
   if (state.tab === 'resources') renderResources();
@@ -799,6 +876,19 @@ function wire() {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => { state.search = e.target.value.trim().toLowerCase(); renderLogs(); }, 120);
   });
+  $('#streams-btn').addEventListener('click', () => {
+    if ($('#streams-pop').hidden) openStreams();
+    else closeStreams();
+  });
+  $('#streams').addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || $('#streams-pop').hidden) return;
+    closeStreams();
+    $('#streams-btn').focus();
+    e.stopPropagation();
+  });
+  document.addEventListener('pointerdown', (e) => {
+    if (!$('#streams').contains(e.target)) closeStreams();
+  });
   $('#follow').addEventListener('change', (e) => { state.follow = e.target.checked; if (state.follow) scrollToBottom(); });
   $('#clear').addEventListener('click', () => {
     if (state.selected !== 'all') act(state.selected, 'clear-logs');
@@ -835,6 +925,7 @@ function wire() {
 
 async function init() {
   wire();
+  loadHidden();
   const data = await api('/api/state');
   state.plan = data.plan;
   state.statuses = data.statuses;
@@ -845,6 +936,7 @@ async function init() {
   renderHeader();
   renderTasks();
   renderHead();
+  renderStreams();
   connect();
   loadMetrics().catch(console.error);
   await loadLogs();

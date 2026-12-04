@@ -116,6 +116,15 @@ async fn rest_and_websocket() {
     assert_eq!(code, 200);
     assert!(body.contains("listening on :3000"), "{body}");
     assert_eq!(http(&addr, "GET", "/api/tasks/99/logs").await.0, 404);
+
+    let (_, body) = http(&addr, "GET", "/api/logs?tail=50").await;
+    assert!(body.contains("listening on :3000"), "{body}");
+    let (code, body) = http(&addr, "GET", &format!("/api/logs?tail=50&exclude={api}")).await;
+    assert_eq!(code, 200);
+    let lines: Value = serde_json::from_str(&body).unwrap();
+    let lines = lines.as_array().unwrap();
+    assert!(!lines.is_empty(), "other tasks' lines are still returned");
+    assert!(lines.iter().all(|l| l["task"] != api), "{body}");
     assert_eq!(
         http(&addr, "POST", &format!("/api/tasks/{api}/bogus"))
             .await
