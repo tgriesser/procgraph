@@ -306,6 +306,16 @@ body.resizing { cursor: col-resize; user-select: none; }
 .plot .line.dashed { stroke-width: 1.5; stroke-dasharray: 4 3; }
 .plot .line.dim { opacity: 0.15; }
 .plot .area { opacity: 0.12; }
+.plot .band { transition: opacity 0.12s; }
+.plot .band.dim { opacity: 0.2; }
+.plot .band-fill { fill-opacity: 0.55; }
+.plot .band-edge { fill: none; stroke-width: 1.5; stroke-linejoin: round; }
+.tip-row.on .tip-name, .tip-row.on .tip-val { font-weight: 650; }
+.tip-row.tip-total { border-bottom: 1px solid var(--border); padding-bottom: 3px; margin-bottom: 3px; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; margin-bottom: 14px; }
+.seg button { background: none; border: 0; padding: 4px 12px; font: inherit; font-size: 12px; color: var(--muted); cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--border); }
+.seg button[aria-pressed="true"] { background: var(--sel); color: var(--text); font-weight: 550; }
 .plot .cross { stroke: var(--faint); stroke-width: 1; }
 .plot .dot { stroke: var(--panel); stroke-width: 2; }
 .plot .hit { fill: transparent; cursor: crosshair; }

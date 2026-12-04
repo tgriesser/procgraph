@@ -272,8 +272,9 @@ Ctrl-C, `q`, **Stop all** in the dashboard, and SIGTERM all shut down the same w
 - Restart, restart with dependents, and stop/start buttons.
 - A details tab (resolved command, env, dependencies, watch globs).
 - A graph tab that draws the DAG colored by state.
-- A resources tab that charts CPU and memory over the last 10 minutes: every task plus the total
-  under **All output**, or just the selected task.
+- A resources tab that charts CPU and memory over the last 10 minutes: every task under
+  **All output**, or just the selected task. All output can be **Stacked** (each task is a band,
+  so the top edge is the total) or drawn as **Lines** with a dashed total.
 
 Keys: `j/k` select, `a` all output, `/` search, `r` restart, `1/2/3/4` switch tabs.
 

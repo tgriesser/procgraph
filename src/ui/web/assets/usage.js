@@ -59,10 +59,13 @@ function yScale(peak, kind) {
 /**
  * Draws one chart into `card`.
  * `series`: [{ name, color, values: (number|null)[], dashed? }] aligned with `times`.
+ * `stacked`: draw each series as a band on top of the previous ones, so the top edge is the
+ * total (`total` holds those sums for the tooltip).
  */
-function chart(card, { kind, times, intervalMs, series, hover }) {
+function chart(card, { kind, times, intervalMs, series, hover, stacked, total }) {
   const fmt = kind === 'cpu' ? fmtCpu : fmtBytes;
   const labeled = series.length > 1 && series.length <= LABEL_MAX;
+  const bands = stacked ? stack(series, times.length) : null;
   const width = Math.max(280, card.clientWidth);
   const m = { top: 10, right: labeled ? 96 : 14, bottom: 22, left: 46 };
   const w = width - m.left - m.right;
@@ -73,6 +76,7 @@ function chart(card, { kind, times, intervalMs, series, hover }) {
   const x = (t) => m.left + ((t - start) / (end - start)) * w;
   let peak = 0;
   for (const s of series) for (const v of s.values) if (v !== null && v > peak) peak = v;
+  if (bands) for (const v of bands[bands.length - 1].hi) peak = Math.max(peak, v);
   const { step, max } = yScale(peak, kind);
   const y = (v) => m.top + h - (v / max) * h;
 
@@ -96,7 +100,20 @@ function chart(card, { kind, times, intervalMs, series, hover }) {
   const gap = intervalMs * 2.5;
   const paths = new Map();
   const ends = [];
-  for (const s of series) {
+  if (bands) {
+    for (const b of bands) {
+      const g = svg('g', { class: 'band' });
+      g.append(
+        svg('path', { class: 'band-fill', d: bandPath(b, times, x, y, gap), fill: b.s.color }),
+        svg('path', { class: 'band-edge', d: linePath(b.hi, times, x, y, gap), stroke: b.s.color }),
+      );
+      paths.set(b.s.name, g);
+      root.append(g);
+      const n = times.length - 1;
+      if (labeled && y(b.lo[n]) - y(b.hi[n]) >= 10) ends.push({ s: b.s, y: y((b.lo[n] + b.hi[n]) / 2) });
+    }
+  }
+  for (const s of bands ? [] : series) {
     let d = '';
     let prev = null;
     s.values.forEach((v, i) => {
@@ -130,7 +147,7 @@ function chart(card, { kind, times, intervalMs, series, hover }) {
   const tip = div('tip');
   tip.hidden = true;
 
-  const show = (clientX) => {
+  const show = (clientX, clientY) => {
     const rect = root.getBoundingClientRect();
     const t = start + ((clientX - rect.left - m.left) / w) * (end - start);
     let i = 0;
@@ -142,22 +159,33 @@ function chart(card, { kind, times, intervalMs, series, hover }) {
     cross.setAttribute('x2', px);
     cross.setAttribute('visibility', 'visible');
     dots.textContent = '';
-    for (const s of rows) dots.append(svg('circle', { class: 'dot', cx: px, cy: y(s.values[i]), r: 4, fill: s.color }));
+    let under = null;
+    if (bands) {
+      const v = ((m.top + h - (clientY - rect.top)) / h) * max;
+      under = bands.find((b) => b.hi[i] > b.lo[i] && v >= b.lo[i] && v < b.hi[i])?.s ?? null;
+    } else {
+      for (const s of rows) dots.append(svg('circle', { class: 'dot', cx: px, cy: y(s.values[i]), r: 4, fill: s.color }));
+    }
     dots.setAttribute('visibility', 'visible');
     tip.textContent = '';
     tip.append(div('tip-time', new Date(times[i]).toTimeString().slice(0, 8)));
-    for (const s of rows.slice(0, 10)) {
-      const row = div('tip-row');
+    const shown = rows.slice(0, 10);
+    if (under && !shown.includes(under)) shown.push(under);
+    const tipRow = (name, color, value, cls) => {
+      const row = div(`tip-row${cls ? ` ${cls}` : ''}`);
       const sw = div('sw');
-      sw.style.background = s.color;
-      row.append(sw, div('tip-name', s.name), div('tip-val', fmt(s.values[i])));
+      sw.style.background = color;
+      row.append(sw, div('tip-name', name), div('tip-val', fmt(value)));
       tip.append(row);
-    }
-    if (rows.length > 10) tip.append(div('tip-more', `+${rows.length - 10} more`));
+    };
+    if (bands && total && total[i] !== null && series.length > 1) tipRow('Total', 'var(--text)', total[i], 'tip-total');
+    for (const s of shown) tipRow(s.name, s.color, s.values[i], s === under ? 'on' : '');
+    if (rows.length > shown.length) tip.append(div('tip-more', `+${rows.length - shown.length} more`));
     tip.hidden = false;
     const left = px + 12 + tip.offsetWidth > width ? px - 12 - tip.offsetWidth : px + 12;
     tip.style.left = `${left}px`;
     hover.x = clientX;
+    hover.y = clientY;
   };
   const hide = () => {
     cross.setAttribute('visibility', 'hidden');
@@ -165,13 +193,56 @@ function chart(card, { kind, times, intervalMs, series, hover }) {
     tip.hidden = true;
   };
   const hit = svg('rect', { class: 'hit', x: m.left, y: m.top, width: w, height: h });
-  hit.addEventListener('pointermove', (e) => show(e.clientX));
+  hit.addEventListener('pointermove', (e) => show(e.clientX, e.clientY));
   hit.addEventListener('pointerleave', () => { hover.x = null; hide(); });
   root.append(hit);
 
   const plot = div('plot');
   plot.append(root, tip);
-  return { plot, paths, show: () => hover.x !== null && show(hover.x) };
+  return { plot, paths, show: () => hover.x !== null && show(hover.x, hover.y) };
+}
+
+/**
+ * Cumulative bands, largest average at the bottom (ties keep the given order). A task with no
+ * process at a sample contributes 0 there, so its band closes up.
+ */
+function stack(series, n) {
+  const avg = (s) => s.values.reduce((a, v) => a + (v ?? 0), 0) / n;
+  const order = series.map((s, k) => ({ s, k, avg: avg(s) })).sort((a, b) => b.avg - a.avg || a.k - b.k);
+  const base = new Array(n).fill(0);
+  return order.map(({ s }) => {
+    const lo = base.slice();
+    for (let i = 0; i < n; i++) base[i] += s.values[i] ?? 0;
+    return { s, lo, hi: base.slice() };
+  });
+}
+
+/** Index runs with no sampling gap (e.g. the machine slept), drawn as separate shapes. */
+function runs(times, gap) {
+  const out = [];
+  let cur = [0];
+  for (let i = 1; i < times.length; i++) {
+    if (times[i] - times[i - 1] > gap) { out.push(cur); cur = []; }
+    cur.push(i);
+  }
+  out.push(cur);
+  return out;
+}
+
+function linePath(values, times, x, y, gap) {
+  return runs(times, gap)
+    .map((r) => r.map((i, k) => `${k ? 'L' : 'M'}${x(times[i]).toFixed(1)},${y(values[i]).toFixed(1)}`).join(''))
+    .join('');
+}
+
+function bandPath(b, times, x, y, gap) {
+  return runs(times, gap)
+    .map((r) => {
+      const top = r.map((i, k) => `${k ? 'L' : 'M'}${x(times[i]).toFixed(1)},${y(b.hi[i]).toFixed(1)}`).join('');
+      const bottom = r.slice().reverse().map((i) => `L${x(times[i]).toFixed(1)},${y(b.lo[i]).toFixed(1)}`).join('');
+      return `${top}${bottom}Z`;
+    })
+    .join('');
 }
 
 function areaPath(values, times, x, y, gap) {
@@ -200,8 +271,14 @@ function stats(values) {
 }
 
 /** Hover position survives the once-a-second redraws. */
-const hovers = { cpu: { x: null }, rss: { x: null } };
+const hovers = { cpu: { x: null, y: null }, rss: { x: null, y: null } };
 let focused = null;
+
+const MODE_KEY = 'procgraph.usage.mode';
+let mode = 'stacked';
+try {
+  if (localStorage.getItem(MODE_KEY) === 'lines') mode = 'lines';
+} catch {}
 
 /**
  * Renders the Resources pane.
@@ -211,38 +288,54 @@ let focused = null;
 export function drawUsage(pane, { history, tasks, total, onSelect }) {
   pane.textContent = '';
   const { times } = history;
+  const many = total && tasks.length > 1;
+  if (many) {
+    const toggle = div('seg');
+    toggle.setAttribute('role', 'group');
+    toggle.setAttribute('aria-label', 'Chart style');
+    for (const [value, text] of [['stacked', 'Stacked'], ['lines', 'Lines']]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = text;
+      b.setAttribute('aria-pressed', String(mode === value));
+      b.addEventListener('click', () => {
+        mode = value;
+        try { localStorage.setItem(MODE_KEY, value); } catch {}
+        drawUsage(pane, { history, tasks, total, onSelect });
+      });
+      toggle.append(b);
+    }
+    pane.append(toggle);
+  }
   if (times.length < 2 || !tasks.length) {
     pane.append(div('usage-empty', times.length < 2 ? 'Collecting samples…' : 'No running processes to measure.'));
     return;
   }
-  const series = (key) => {
-    const out = tasks.map((t) => ({ name: t.name, color: t.color, values: t.samples.map((u) => (u ? u[key] : null)) }));
-    if (total && tasks.length > 1) {
-      const sum = times.map((_, i) => {
-        let any = false;
-        let acc = 0;
-        for (const t of tasks) if (t.samples[i]) { any = true; acc += t.samples[i][key]; }
-        return any ? acc : null;
-      });
-      out.unshift({ name: 'Total', color: 'var(--text)', values: sum, dashed: true });
-    }
-    return out;
-  };
+  const stacked = many && mode === 'stacked';
+  const sum = (key) => times.map((_, i) => {
+    let any = false;
+    let acc = 0;
+    for (const t of tasks) if (t.samples[i]) { any = true; acc += t.samples[i][key]; }
+    return any ? acc : null;
+  });
+  const series = (key) => tasks.map((t) => ({ name: t.name, color: t.color, values: t.samples.map((u) => (u ? u[key] : null)) }));
   const charts = [];
   for (const [key, title, fmt] of [['cpu', 'CPU', fmtCpu], ['rss', 'Memory (RSS)', fmtBytes]]) {
     const data = series(key);
+    const totals = many ? sum(key) : null;
+    if (many && !stacked) data.unshift({ name: 'Total', color: 'var(--text)', values: totals, dashed: true });
     const card = div('usage-card');
     pane.append(card);
     const head = div('usage-head');
     head.append(div('usage-title', title));
-    const st = stats(data[0].values);
+    const st = stats(totals ?? data[0].values);
     if (st) {
       const what = total && tasks.length > 1 ? 'total ' : '';
       const of = key === 'cpu' && history.cores ? ` · max ${fmtCpu(history.cores * 100)} (${history.cores} cores)` : '';
       head.append(div('usage-stats', `${what}now ${st.now === null ? '—' : fmt(st.now)} · peak ${fmt(st.peak)} · avg ${fmt(st.avg)}${of}`));
     }
     card.append(head);
-    const c = chart(card, { kind: key, times, intervalMs: history.interval_ms, series: data, hover: hovers[key] });
+    const c = chart(card, { kind: key, times, intervalMs: history.interval_ms, series: data, hover: hovers[key], stacked, total: totals });
     card.append(c.plot);
     charts.push(c);
     c.show();
@@ -261,7 +354,7 @@ export function drawUsage(pane, { history, tasks, total, onSelect }) {
     .sort((a, b) => (b.rss?.now ?? -1) - (a.rss?.now ?? -1));
   const setFocus = (name) => {
     focused = name;
-    for (const c of charts) for (const [n, p] of c.paths) p.classList.toggle('dim', name !== null && n !== name);
+    for (const c of charts) for (const [n, p] of c.paths) p.classList.toggle('dim', name !== null && n !== name && n !== 'Total');
   };
   for (const { t, cpu, rss } of rows) {
     const tr = document.createElement('tr');
@@ -288,5 +381,5 @@ export function drawUsage(pane, { history, tasks, total, onSelect }) {
   legend.append(body);
   pane.append(legend);
   if (focused && tasks.some((t) => t.name === focused)) setFocus(focused);
-  pane.append(div('usage-note', 'CPU is a percentage of one core (100% = one core fully busy), summed over each task and every process it started. Hover a row to pick out its lines.'));
+  pane.append(div('usage-note', `CPU is a percentage of one core (100% = one core fully busy), summed over each task and every process it started. Hover a row to pick out its ${stacked ? 'bands' : 'lines'}.`));
 }
