@@ -99,6 +99,7 @@ button, input { font: inherit; color: inherit; }
 }
 .banner[data-kind="fail"] { background: color-mix(in srgb, var(--fail) 14%, transparent); color: var(--fail); }
 .banner[data-kind="stop"] { background: var(--panel-2); color: var(--muted); }
+.banner a { color: inherit; text-underline-offset: 2px; }
 .conn { font-size: 11px; color: var(--muted); display: inline-flex; align-items: center; gap: 6px; }
 .conn::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--idle); }
 .conn[data-state="live"]::before { background: var(--ok); }
