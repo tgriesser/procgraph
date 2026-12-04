@@ -107,8 +107,9 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
                 });
         left.push(
             Span::from(format!(
-                "  cpu {} · mem {}",
+                "  cpu {}/{} · mem {}",
                 fmt_cpu(total.cpu),
+                fmt_cpu(h.cores as f32 * 100.0),
                 fmt_bytes(total.rss)
             ))
             .dark_gray(),
