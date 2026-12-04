@@ -207,6 +207,9 @@ fn draw_logs(frame: &mut Frame, area: Rect, app: &mut App, snap: &Snapshot) {
             if let Some(pid) = st.pid {
                 t.push(Span::from(format!(" · pid {pid}")).dark_gray());
             }
+            for port in &st.ports {
+                t.push(Span::from(format!(" · :{port}")).cyan());
+            }
             if st.runs > 1 {
                 t.push(Span::from(format!(" · run {}", st.runs)).dark_gray());
             }

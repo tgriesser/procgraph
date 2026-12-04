@@ -7,6 +7,9 @@ const TAIL = 2000;
 const TASK_COLORS = ['var(--a6)', 'var(--a5)', 'var(--a3)', 'var(--a2)', 'var(--a4)', 'var(--a9)'];
 const SETTLED = new Set(['idle', 'skipped', 'succeeded', 'failed', 'blocked', 'stopped']);
 const LABELS = { succeeded: 'done' };
+const SIDE_DEFAULT = 280;
+const SIDE_MIN = 180;
+const SIDE_KEY = 'procgraph.sidebar-width';
 
 const state = {
   plan: null,
@@ -208,30 +211,48 @@ function taskRow(id) {
   const tags = [];
   if (t.kind === 'service') tags.push('svc');
   if (t.watch) tags.push('watch');
-  const row = el(
-    'button',
-    { class: 'row', type: 'button', 'data-id': id, title: t.description || t.name, onclick: () => select(id) },
-    el('span', { class: 'dot' }),
-    el('span', { class: 'name' }, t.name),
-    ...tags.map((x) => el('span', { class: 'tag' }, x)),
-    el('span', { class: 'badge' }),
-    el('span', { class: 'aux' }),
+  const item = el(
+    'div',
+    { class: 'item', 'data-id': id },
+    el(
+      'button',
+      { class: 'row', type: 'button', title: t.description || t.name, onclick: () => select(id) },
+      el('span', { class: 'dot' }),
+      el('span', { class: 'name' }, t.name),
+      ...tags.map((x) => el('span', { class: 'tag' }, x)),
+      el('span', { class: 'badge' }),
+      el('span', { class: 'aux' }),
+    ),
+    el('div', { class: 'ports', hidden: true }),
   );
-  updateRow(row, id);
-  return row;
+  updateRow(item, id);
+  return item;
 }
 
-function updateRow(row, id) {
+function portLink(port, cls) {
+  const url = `http://localhost:${port}`;
+  return el('a', { class: cls, href: url, target: '_blank', rel: 'noopener', title: `Open ${url}` }, `:${port}`);
+}
+
+function updateRow(item, id) {
   const st = state.statuses[id];
-  row.querySelector('.dot').className = `dot st-${st.state}`;
+  item.querySelector('.dot').className = `dot st-${st.state}`;
   const live = st.state === 'running' || st.state === 'ready' || st.state === 'succeeded' || st.state === 'failed';
-  row.querySelector('.aux').textContent = live ? elapsed(st) : label(st.state);
-  row.querySelector('.badge').textContent = st.restarts ? `↻${st.restarts}` : '';
+  item.querySelector('.aux').textContent = live ? elapsed(st) : label(st.state);
+  item.querySelector('.badge').textContent = st.restarts ? `↻${st.restarts}` : '';
+  // Rebuilt only on change so the once-a-second tick doesn't steal hover or focus.
+  const key = st.ports.join(',');
+  if (item.dataset.ports !== key) {
+    item.dataset.ports = key;
+    const ports = item.querySelector('.ports');
+    ports.replaceChildren(...st.ports.map((p) => portLink(p)));
+    ports.hidden = !st.ports.length;
+  }
 }
 
 function renderRow(id) {
-  const row = document.querySelector(`.row[data-id="${id}"]`);
-  if (row) updateRow(row, id);
+  const item = document.querySelector(`.item[data-id="${id}"]`);
+  if (item) updateRow(item, id);
 }
 
 function renderCounts() {
@@ -241,8 +262,8 @@ function renderCounts() {
 }
 
 function renderSelection() {
-  for (const row of document.querySelectorAll('#tasks .row')) {
-    row.setAttribute('aria-current', String(Number(row.dataset.id) === state.selected));
+  for (const item of document.querySelectorAll('#tasks .item')) {
+    item.querySelector('.row').setAttribute('aria-current', String(Number(item.dataset.id) === state.selected));
   }
   $('#all-row').setAttribute('aria-current', String(state.selected === 'all'));
 }
@@ -453,6 +474,7 @@ function renderDetails() {
       ['Working dir', code(t.cwd)],
       ['Depends on', taskLinks(t.deps)],
       ['Needed by', taskLinks(t.dependents)],
+      ['Listening on', st.ports.length ? el('span', {}, ...st.ports.flatMap((p, i) => (i ? [', ', portLink(p, 'port')] : [portLink(p, 'port')]))) : null],
       ['Ready when', readyWhen(t)],
       ['Fails when', t.fail_on ? code(`/${t.fail_on}/`) : null],
       ['Ready timeout', t.ready_timeout ? fmtDur(t.ready_timeout) : null],
@@ -682,9 +704,60 @@ function tick() {
   if (state.selected !== 'all') renderHead();
 }
 
+// ---------- sidebar width ----------
+
+function setSideWidth(px, save) {
+  const max = Math.max(SIDE_MIN, Math.min(800, window.innerWidth - 320));
+  const w = Math.round(Math.min(max, Math.max(SIDE_MIN, px)));
+  document.documentElement.style.setProperty('--side-w', `${w}px`);
+  $('#resizer').setAttribute('aria-valuenow', String(w));
+  if (save) {
+    try { localStorage.setItem(SIDE_KEY, String(w)); } catch {}
+  }
+  return w;
+}
+
+function wireResizer() {
+  const handle = $('#resizer');
+  handle.setAttribute('aria-valuemin', String(SIDE_MIN));
+  let saved = SIDE_DEFAULT;
+  try { saved = Number(localStorage.getItem(SIDE_KEY)) || SIDE_DEFAULT; } catch {}
+  let width = setSideWidth(saved, false);
+  handle.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    handle.setPointerCapture(e.pointerId);
+    document.body.classList.add('resizing');
+    const left = $('.sidebar').getBoundingClientRect().left;
+    const move = (ev) => { width = setSideWidth(ev.clientX - left, false); };
+    const up = () => {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', up);
+      handle.removeEventListener('pointercancel', up);
+      document.body.classList.remove('resizing');
+      width = setSideWidth(width, true);
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', up);
+    handle.addEventListener('pointercancel', up);
+  });
+  handle.addEventListener('dblclick', () => { width = setSideWidth(SIDE_DEFAULT, true); });
+  handle.addEventListener('keydown', (e) => {
+    const step = e.shiftKey ? 64 : 16;
+    if (e.key === 'ArrowLeft') width = setSideWidth(width - step, true);
+    else if (e.key === 'ArrowRight') width = setSideWidth(width + step, true);
+    else if (e.key === 'Home') width = setSideWidth(SIDE_DEFAULT, true);
+    else return;
+    e.preventDefault();
+  });
+  // Clamp to the window without forgetting the chosen width.
+  window.addEventListener('resize', () => setSideWidth(width, false));
+}
+
 // ---------- wiring ----------
 
 function wire() {
+  wireResizer();
   $('#all-row').addEventListener('click', () => select('all'));
   $('#filter').addEventListener('input', (e) => { state.filter = e.target.value; renderTasks(); });
   for (const b of document.querySelectorAll('[role="tab"]')) b.addEventListener('click', () => setTab(b.dataset.tab));

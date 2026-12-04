@@ -262,7 +262,8 @@ Ctrl-C, `q`, **Stop all** in the dashboard, and SIGTERM all shut down the same w
 
 **Dashboard** (`--web`) has:
 
-- A task list grouped by layer.
+- A task list grouped by layer, in a sidebar you can resize by dragging its edge (double-click
+  resets it). Under each task, links to the TCP ports its processes are listening on.
 - Live logs with ANSI colors, search, and follow mode.
 - Restart, restart with dependents, and stop/start buttons.
 - A details tab (resolved command, env, dependencies, watch globs).
@@ -364,6 +365,7 @@ Layout:
 | `src/graph.rs` | Closure, cycle detection, layering |
 | `src/engine.rs` | Supervisor: task state machine, spawning, signals, restarts, retries |
 | `src/watch.rs` | Debounced glob watching (notify + globset) |
+| `src/ports.rs` | Listening ports per process group, via `lsof` |
 | `src/logs.rs` | Bounded per-task and interleaved log buffers |
 | `src/ui/tui/` | ratatui app (`app.rs` state/keys, `view.rs` drawing) |
 | `src/validate.rs` | Whole-config checks shared by `validate` and the editor |
@@ -376,4 +378,5 @@ Layout:
 The UIs talk to the engine only through `Command`s (start/stop/restart/shutdown), a broadcast
 stream of `Event`s, and a shared snapshot. Any number of front ends can attach to one run.
 
-Platform: macOS and Linux (it uses Unix process groups and signals).
+Platform: macOS and Linux (it uses Unix process groups and signals). Showing listening ports
+needs `lsof`; without it, ports just aren't shown.
