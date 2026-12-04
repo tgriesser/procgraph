@@ -1,4 +1,5 @@
 import { drawGraph } from '/graph.js';
+import { formatDashboard, navigate, parseDashboard } from '/router.js';
 import { drawUsage, fmtBytes, fmtCpu } from '/usage.js';
 
 const $ = (sel) => document.querySelector(sel);
@@ -732,13 +733,31 @@ function renderResources() {
   });
 }
 
-// ---------- selection & tabs ----------
+// ---------- selection, tabs & URL ----------
 
-function select(id) {
+/** `nav`: 'push' adds a history entry, 'replace' updates the current one, null leaves the URL alone. */
+function syncUrl(nav) {
+  if (!nav) return;
+  const task = state.selected === 'all' ? null : state.plan.tasks[state.selected].name;
+  navigate(formatDashboard({ task, tab: state.tab }), { replace: nav === 'replace' });
+}
+
+function routeTask(route) {
+  const t = route.task != null && state.plan.tasks.find((x) => x.name === route.task);
+  return t ? t.id : 'all';
+}
+
+function onPopState() {
+  const route = parseDashboard(location);
+  select(routeTask(route), null);
+  setTab(route.tab, null);
+  syncUrl('replace');
+}
+
+function select(id, nav = 'push') {
   if (state.selected === id) return;
   state.selected = id;
-  const name = id === 'all' ? '' : state.plan.tasks[id].name;
-  history.replaceState(null, '', name ? `#${encodeURIComponent(name)}` : location.pathname);
+  syncUrl(nav);
   state.follow = true;
   $('#follow').checked = true;
   renderSelection();
@@ -753,8 +772,10 @@ function select(id) {
   loadLogs();
 }
 
-function setTab(tab) {
+function setTab(tab, nav = 'push') {
+  if (state.tab === tab) return;
   state.tab = tab;
+  syncUrl(nav);
   for (const b of document.querySelectorAll('[role="tab"]')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
   for (const name of ['logs', 'details', 'graph', 'resources']) $(`#tab-${name}`).hidden = name !== tab;
   $('#log-tools').style.visibility = tab === 'logs' ? 'visible' : 'hidden';
@@ -836,6 +857,7 @@ async function reloadPlan(summary) {
   }
   const t = name && state.plan.tasks.find((x) => x.name === name);
   state.selected = t ? t.id : 'all';
+  syncUrl('replace');
   renderHeader();
   renderTasks();
   renderHead();
@@ -971,8 +993,9 @@ function wire() {
     }
     const order = state.plan.layers.flat();
     const idx = state.selected === 'all' ? -1 : order.indexOf(state.selected);
-    if (e.key === 'j' || e.key === 'ArrowDown') { select(order[Math.min(order.length - 1, idx + 1)]); e.preventDefault(); }
-    else if (e.key === 'k' || e.key === 'ArrowUp') { select(idx <= 0 ? 'all' : order[idx - 1]); e.preventDefault(); }
+    // Stepping replaces the history entry so holding j/k doesn't bury the previous page.
+    if (e.key === 'j' || e.key === 'ArrowDown') { select(order[Math.min(order.length - 1, idx + 1)], 'replace'); e.preventDefault(); }
+    else if (e.key === 'k' || e.key === 'ArrowUp') { select(idx <= 0 ? 'all' : order[idx - 1], 'replace'); e.preventDefault(); }
     else if (e.key === '/') { setTab('logs'); $('#search').focus(); e.preventDefault(); }
     else if (e.key === 'r' && state.selected !== 'all') act(state.selected, 'restart');
     else if (e.key === 'a') select('all');
@@ -982,6 +1005,7 @@ function wire() {
     else if (e.key === '4') setTab('resources');
   });
   window.addEventListener('resize', () => { if (state.tab === 'resources') renderResources(); });
+  window.addEventListener('popstate', onPopState);
 }
 
 async function init() {
@@ -991,13 +1015,14 @@ async function init() {
   state.plan = data.plan;
   state.statuses = data.statuses;
   state.run = data.run;
-  const fromHash = decodeURIComponent(location.hash.slice(1));
-  const t = state.plan.tasks.find((x) => x.name === fromHash);
-  state.selected = t ? t.id : 'all';
+  const route = parseDashboard(location);
+  state.selected = routeTask(route);
   renderHeader();
   renderTasks();
   renderHead();
   renderStreams();
+  setTab(route.tab, null);
+  syncUrl('replace');
   connect();
   loadMetrics().catch(console.error);
   await loadLogs();

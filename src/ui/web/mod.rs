@@ -35,6 +35,7 @@ const ASSETS: &[(&str, &str, &str)] = &[
     ("/config-doc.js", JS, include_str!("assets/config-doc.js")),
     ("/schema.js", JS, include_str!("assets/schema.js")),
     ("/highlight.js", JS, include_str!("assets/highlight.js")),
+    ("/router.js", JS, include_str!("assets/router.js")),
     (
         "/vendor/yaml.mjs",
         JS,
@@ -142,8 +143,14 @@ pub async fn serve(state: AppState, port: u16) -> Result<String> {
 
 pub fn router(state: AppState) -> Router {
     Router::new()
+        // Client-side routes (see assets/router.js): each serves its page, which reads the URL.
         .route("/", get(index))
-        .route("/edit", get(|| async { Html(EDITOR_HTML) }))
+        .route("/details", get(index))
+        .route("/graph", get(index))
+        .route("/resources", get(index))
+        .route("/tasks/{*rest}", get(index))
+        .route("/edit", get(editor))
+        .route("/edit/{*rest}", get(editor))
         .route("/api/state", get(state_handler))
         .route("/api/logs", get(all_logs))
         .route("/api/metrics", get(metrics))
@@ -195,6 +202,10 @@ async fn index(State(state): State<AppState>) -> Response {
         Some(_) => Html(INDEX_HTML).into_response(),
         None => Redirect::temporary("/edit").into_response(),
     }
+}
+
+async fn editor() -> Html<&'static str> {
+    Html(EDITOR_HTML)
 }
 
 async fn static_asset(uri: Uri) -> Response {
