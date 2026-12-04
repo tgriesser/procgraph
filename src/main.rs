@@ -66,7 +66,7 @@ enum Cmd {
 
 #[derive(Args)]
 struct SelectArgs {
-    /// Targets, tasks or task groups. Defaults to the `default` target.
+    /// Targets, tasks or task groups. Defaults to the `default` target; `run` on a terminal asks.
     names: Vec<String>,
     /// Profile to apply (overrides the target's).
     #[arg(short, long)]
@@ -135,14 +135,20 @@ fn real_main(cli: Cli) -> Result<i32> {
             port,
             no_launch,
         } => {
-            let selection = sel.selection();
+            let mut selection = sel.selection();
+            if selection.names.is_empty() && interactive() {
+                let default = cfg.raw.targets.contains_key("default").then_some("default");
+                match ui::picker::pick(plan::choices(&cfg)?, default)? {
+                    Some(name) => {
+                        eprintln!("procgraph run {name}");
+                        selection.names.push(name);
+                    }
+                    None => return Ok(130),
+                }
+            }
             let plan = plan::resolve(&cfg, &selection)?;
             let ui = match ui {
-                UiKind::Auto
-                    if std::io::stdout().is_terminal() && std::env::var_os("CI").is_none() =>
-                {
-                    UiKind::Tui
-                }
+                UiKind::Auto if std::io::stdout().is_terminal() && !ci() => UiKind::Tui,
                 UiKind::Auto => UiKind::Plain,
                 other => *other,
             };
@@ -177,6 +183,15 @@ fn real_main(cli: Cli) -> Result<i32> {
         Cmd::Validate => validate(&cfg),
         Cmd::Edit { .. } => unreachable!(),
     }
+}
+
+fn ci() -> bool {
+    std::env::var_os("CI").is_some()
+}
+
+/// Whether someone is at the keyboard to answer the picker.
+fn interactive() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && !ci()
 }
 
 struct WebOptions {

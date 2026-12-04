@@ -472,6 +472,74 @@ fn select<'a>(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChoiceKind {
+    Target,
+    Group,
+    Task,
+}
+
+/// Something `run` accepts by name, for the interactive picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub kind: ChoiceKind,
+    pub name: String,
+    pub detail: String,
+}
+
+/// Targets, then matrix groups, then individual tasks, each in config order.
+pub fn choices(cfg: &Config) -> Result<Vec<Choice>> {
+    let mut out: Vec<Choice> = cfg
+        .raw
+        .targets
+        .iter()
+        .map(|(name, t)| {
+            let t = t.full();
+            Choice {
+                kind: ChoiceKind::Target,
+                name: name.clone(),
+                detail: t.description.clone().unwrap_or_else(|| t.tasks.join(", ")),
+            }
+        })
+        .collect();
+    let instances = expand_instances(cfg)?;
+    for (key, raw) in &cfg.raw.tasks {
+        if raw.matrix.is_none() {
+            continue;
+        }
+        let members: Vec<&str> = instances
+            .iter()
+            .filter(|i| i.group == Some(key.as_str()))
+            .map(|i| i.name.as_str())
+            .collect();
+        out.push(Choice {
+            kind: ChoiceKind::Group,
+            name: key.clone(),
+            detail: raw
+                .description
+                .clone()
+                .unwrap_or_else(|| members.join(", ")),
+        });
+    }
+    out.extend(instances.iter().map(|i| {
+        Choice {
+            kind: ChoiceKind::Task,
+            name: i.name.clone(),
+            detail: i
+                .raw
+                .description
+                .clone()
+                .or_else(|| {
+                    let cmd = i.raw.cmd.as_deref()?.trim();
+                    let line = cmd.lines().next()?.trim();
+                    interpolate(line, &|k| i.matrix.get(k).cloned(), Unknown::Keep).ok()
+                })
+                .unwrap_or_default(),
+        }
+    }));
+    Ok(out)
+}
+
 pub(crate) fn expand_instances(cfg: &Config) -> Result<Vec<Instance<'_>>> {
     let mut out = Vec::new();
     for (key, raw) in &cfg.raw.tasks {

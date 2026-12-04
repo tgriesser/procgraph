@@ -56,7 +56,8 @@ in it at least once.
 ```sh
 cd examples/demo
 
-procgraph run                      # the `default` target in the TUI
+procgraph run                      # pick a target, group or task, then run it in the TUI
+procgraph run dev                  # skip the picker: run the `dev` target
 procgraph run --web                # ...and the dashboard at http://127.0.0.1:4545
 procgraph run --ui web             # dashboard plus plain output, no TUI
 procgraph run build --ui plain     # a one-shot target: exits 0/1 when finished, good for CI
@@ -96,7 +97,10 @@ procgraph [-c FILE] validate
 procgraph [-c FILE] edit [--port N] [--no-launch]
 ```
 
-- `NAMES` can be targets, tasks, or matrix groups. With no names, procgraph runs the `default` target.
+- `NAMES` can be targets, tasks, or matrix groups. With no names on a terminal, `run` lists them
+  all to pick from: ↑/↓ to move, type to filter, Enter to run, Esc to cancel. The `default`
+  target, if there is one, starts highlighted. When stdin or stdout isn't a terminal, or `$CI` is
+  set, it runs the `default` target instead.
 - Without `-c`, procgraph uses the nearest `procgraph.yaml` (or `.yml`) in the current directory
   or a parent. `$PROCGRAPH_CONFIG` also works.
 - `--ui auto` (the default) picks the TUI on a terminal and plain output when piped or when `$CI` is set.

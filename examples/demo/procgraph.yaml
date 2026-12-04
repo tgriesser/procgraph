@@ -1,6 +1,6 @@
 # A self-contained demo that only needs `sh`. Try:
-#   procgraph run              # the `default` target, in the TUI
-#   procgraph run --web        # ...plus the dashboard on http://127.0.0.1:4545
+#   procgraph run              # pick what to run, then watch it in the TUI
+#   procgraph run dev --web    # the `dev` target plus the dashboard on http://127.0.0.1:4545
 #   procgraph run build --ui plain
 #   procgraph run --profile test
 #   procgraph graph dev
