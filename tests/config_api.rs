@@ -244,6 +244,7 @@ async fn cross_origin_requests_are_refused() {
     assert!(head.to_lowercase().contains("location: /edit"), "{head}");
     assert_eq!(http.get("/edit").await.0, 200);
     assert_eq!(http.get("/vendor/yaml.mjs").await.0, 200);
+    assert_eq!(http.get("/highlight.js").await.0, 200);
 }
 
 #[tokio::test]

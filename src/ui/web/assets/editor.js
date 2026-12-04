@@ -1,5 +1,6 @@
 import { ConfigDoc, envValue } from '/config-doc.js';
 import { drawGraph } from '/graph.js';
+import { yamlTokens } from '/highlight.js';
 import {
   DURATION,
   GLOBAL_FIELDS,
@@ -933,7 +934,13 @@ function setView(view) {
 function syncSource() {
   const ta = $('#source');
   if (ta.value !== state.doc.text) ta.value = state.doc.text;
+  renderHighlight();
   renderGutter();
+}
+
+function renderHighlight() {
+  const runs = yamlTokens($('#source').value);
+  $('#highlight').replaceChildren(...runs.map(([cls, text]) => (cls ? el('span', { class: `t-${cls}` }, text) : text)));
 }
 
 function renderGutter() {
@@ -964,6 +971,7 @@ function selectLine(n) {
 
 let sourceTimer;
 function onSourceInput() {
+  renderHighlight();
   renderGutter();
   clearTimeout(sourceTimer);
   sourceTimer = setTimeout(() => {
