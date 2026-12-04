@@ -229,9 +229,35 @@ function taskRow(id) {
   return item;
 }
 
-function portLink(port, cls) {
-  const url = `http://localhost:${port}`;
-  return el('a', { class: cls, href: url, target: '_blank', rel: 'noopener', title: `Open ${url}` }, `:${port}`);
+function portLinks(id, ports, cls) {
+  return ports.map((p) => {
+    if (!p.debugger) {
+      const url = `http://localhost:${p.number}`;
+      return el('a', { class: cls, href: url, target: '_blank', rel: 'noopener', title: `Open ${url}` }, `:${p.number}`);
+    }
+    const open = el(
+      'a',
+      { class: cls, href: `/api/tasks/${id}/debugger/${p.number}/open`, target: '_blank', rel: 'noopener', title: `Open DevTools for :${p.number}` },
+      `:${p.number}`,
+      el('span', { class: 'dbg' }, 'debug'),
+    );
+    const copy = el(
+      'button',
+      { class: 'copy', type: 'button', title: "Copy the devtools:// link, for Chrome's address bar", 'aria-label': `Copy DevTools link for :${p.number}`, onclick: () => copyDevtools(id, p.number) },
+      '⧉',
+    );
+    return el('span', { class: 'port-group' }, open, copy);
+  });
+}
+
+async function copyDevtools(id, port) {
+  try {
+    const { native } = await api(`/api/tasks/${id}/debugger/${port}`);
+    await navigator.clipboard.writeText(native);
+    toast(native.startsWith('devtools:') ? "Copied the DevTools link; paste it into Chrome's address bar" : 'Copied the DevTools link');
+  } catch {
+    toast(`Couldn't get a DevTools link for :${port}`);
+  }
 }
 
 function updateRow(item, id) {
@@ -241,11 +267,11 @@ function updateRow(item, id) {
   item.querySelector('.aux').textContent = live ? elapsed(st) : label(st.state);
   item.querySelector('.badge').textContent = st.restarts ? `↻${st.restarts}` : '';
   // Rebuilt only on change so the once-a-second tick doesn't steal hover or focus.
-  const key = st.ports.join(',');
+  const key = st.ports.map((p) => `${p.number}${p.debugger ? 'd' : ''}`).join(',');
   if (item.dataset.ports !== key) {
     item.dataset.ports = key;
     const ports = item.querySelector('.ports');
-    ports.replaceChildren(...st.ports.map((p) => portLink(p)));
+    ports.replaceChildren(...portLinks(id, st.ports));
     ports.hidden = !st.ports.length;
   }
 }
@@ -474,7 +500,7 @@ function renderDetails() {
       ['Working dir', code(t.cwd)],
       ['Depends on', taskLinks(t.deps)],
       ['Needed by', taskLinks(t.dependents)],
-      ['Listening on', st.ports.length ? el('span', {}, ...st.ports.flatMap((p, i) => (i ? [', ', portLink(p, 'port')] : [portLink(p, 'port')]))) : null],
+      ['Listening on', st.ports.length ? el('span', { class: 'ports-inline' }, ...portLinks(state.selected, st.ports, 'port')) : null],
       ['Ready when', readyWhen(t)],
       ['Fails when', t.fail_on ? code(`/${t.fail_on}/`) : null],
       ['Ready timeout', t.ready_timeout ? fmtDur(t.ready_timeout) : null],

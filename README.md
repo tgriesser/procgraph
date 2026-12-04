@@ -264,6 +264,10 @@ Ctrl-C, `q`, **Stop all** in the dashboard, and SIGTERM all shut down the same w
 
 - A task list grouped by layer, in a sidebar you can resize by dragging its edge (double-click
   resets it). Under each task, links to the TCP ports its processes are listening on.
+- Debugger ports (`node --inspect`, Chrome's `--remote-debugging-port`) are marked **debug**.
+  Clicking one opens Chrome's hosted DevTools attached to the process; Chrome asks once to let
+  that page reach your local network. Pages can't open `devtools://` links, so **⧉** copies the
+  built-in DevTools link instead, for pasting into the address bar.
 - Live logs with ANSI colors, search, and follow mode.
 - Restart, restart with dependents, and stop/start buttons.
 - A details tab (resolved command, env, dependencies, watch globs).
@@ -367,7 +371,7 @@ Layout:
 | `src/graph.rs` | Closure, cycle detection, layering |
 | `src/engine.rs` | Supervisor: task state machine, spawning, signals, restarts, retries |
 | `src/watch.rs` | Debounced glob watching (notify + globset) |
-| `src/ports.rs` | Listening ports per process group, via `lsof` |
+| `src/ports.rs` | Listening ports per process group (via `lsof`), debugger detection and DevTools links |
 | `src/logs.rs` | Bounded per-task and interleaved log buffers |
 | `src/ui/tui/` | ratatui app (`app.rs` state/keys, `view.rs` drawing) |
 | `src/validate.rs` | Whole-config checks shared by `validate` and the editor |
