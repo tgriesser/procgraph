@@ -33,6 +33,7 @@ const ASSETS: &[(&str, &str, &str)] = &[
     ("/editor.css", CSS, include_str!("assets/editor.css")),
     ("/config-doc.js", JS, include_str!("assets/config-doc.js")),
     ("/schema.js", JS, include_str!("assets/schema.js")),
+    ("/highlight.js", JS, include_str!("assets/highlight.js")),
     (
         "/vendor/yaml.mjs",
         JS,
