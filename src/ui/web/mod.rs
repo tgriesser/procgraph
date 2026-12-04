@@ -7,6 +7,7 @@ use crate::engine::{Command, Engine, Event, RunStatus, TaskStatus};
 use crate::logs::LogLine;
 use crate::metrics::{History, Sample};
 use crate::plan::Plan;
+use crate::ports::{self, DevTools};
 use crate::reload::ConfigSource;
 use anyhow::{Context, Result};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -146,6 +147,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/logs", get(all_logs))
         .route("/api/metrics", get(metrics))
         .route("/api/tasks/{id}/logs", get(task_logs))
+        .route("/api/tasks/{id}/debugger/{port}", get(debugger))
+        .route("/api/tasks/{id}/debugger/{port}/open", get(open_debugger))
         .route("/api/tasks/{id}/{action}", post(task_action))
         .route("/api/shutdown", post(shutdown))
         .route("/api/events", get(events))
@@ -255,6 +258,42 @@ async fn task_logs(
     Ok(Json(
         engine.logs().tail(Some(id), q.tail.unwrap_or(DEFAULT_TAIL)),
     ))
+}
+
+/// DevTools links for one of a task's debugger ports.
+async fn devtools(state: &AppState, id: usize, port: u16) -> Result<DevTools, Response> {
+    let engine = state.engine().map_err(IntoResponse::into_response)?;
+    let ours = id < engine.plan().tasks.len()
+        && engine
+            .status(id)
+            .ports
+            .iter()
+            .any(|p| p.number == port && p.debugger);
+    if !ours {
+        return Err((StatusCode::NOT_FOUND, format!("no debugger on :{port}")).into_response());
+    }
+    ports::devtools(port).await.ok_or_else(|| {
+        let msg = format!("the debugger on :{port} has no target to inspect right now");
+        (StatusCode::BAD_GATEWAY, msg).into_response()
+    })
+}
+
+async fn debugger(
+    State(state): State<AppState>,
+    Path((id, port)): Path<(usize, u16)>,
+) -> Result<Json<DevTools>, Response> {
+    devtools(&state, id, port).await.map(Json)
+}
+
+/// A plain link target, so the dashboard can open DevTools in a new tab without a popup.
+async fn open_debugger(
+    State(state): State<AppState>,
+    Path((id, port)): Path<(usize, u16)>,
+) -> Response {
+    match devtools(&state, id, port).await {
+        Ok(d) => Redirect::temporary(&d.frontend).into_response(),
+        Err(resp) => resp,
+    }
 }
 
 async fn task_action(

@@ -1,3 +1,4 @@
+use procgraph::ports::{self, Port};
 use procgraph::{Command, Config, Engine, Selection, TaskState, plan};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -269,11 +270,64 @@ targets:
 "#
     ));
     let id = r.id("web");
-    r.until("port", 15, |r| r.engine.status(id).ports == vec![port])
-        .await;
+    r.until("port", 15, |r| {
+        r.engine.status(id).ports
+            == vec![Port {
+                number: port,
+                debugger: false,
+            }]
+    })
+    .await;
     r.engine.send(Command::Stop(id));
     r.until("stopped", 10, |r| r.state("web") == TaskState::Stopped)
         .await;
     assert!(r.engine.status(id).ports.is_empty());
+    r.shutdown().await;
+}
+
+#[tokio::test]
+async fn recognizes_a_node_debugger_port() {
+    let have = |cmd: &str| {
+        std::process::Command::new(cmd)
+            .arg("--version")
+            .output()
+            .is_ok()
+    };
+    if !have("lsof") || !have("node") {
+        eprintln!("skipping: needs lsof and node");
+        return;
+    }
+    let port = free_port();
+    let r = Run::new(&format!(
+        r#"
+tasks:
+  api:
+    kind: service
+    cmd: node --inspect=127.0.0.1:{port} -e "setInterval(() => {{}}, 1000)"
+targets:
+  default: [api]
+"#
+    ));
+    let id = r.id("api");
+    r.until("debugger port", 15, |r| {
+        r.engine.status(id).ports
+            == vec![Port {
+                number: port,
+                debugger: true,
+            }]
+    })
+    .await;
+    let devtools = ports::devtools(port).await.expect("a target");
+    let ws = format!("ws=127.0.0.1:{port}/");
+    assert!(devtools.native.starts_with("devtools://devtools/bundled/"));
+    assert!(devtools.native.contains(&ws), "{}", devtools.native);
+    assert!(
+        devtools
+            .frontend
+            .starts_with("https://chrome-devtools-frontend.appspot.com/serve_rev/@"),
+        "{}",
+        devtools.frontend
+    );
+    assert!(devtools.frontend.contains(&ws), "{}", devtools.frontend);
     r.shutdown().await;
 }

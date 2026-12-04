@@ -5,6 +5,7 @@ use crate::config::{Kind, RestartPolicy};
 use crate::logs::{LogLine, LogStore, Stream, now_ms, strip_ansi};
 use crate::metrics::Metrics;
 use crate::plan::Plan;
+use crate::ports::{Port, Scanner};
 use crate::watch;
 use anyhow::Result;
 use nix::pty::{Winsize, openpty};
@@ -89,7 +90,7 @@ pub struct TaskStatus {
     pub state: TaskState,
     pub pid: Option<u32>,
     /// TCP ports the task's processes are listening on, refreshed every few seconds.
-    pub ports: Vec<u16>,
+    pub ports: Vec<Port>,
     pub runs: u32,
     pub restarts: u32,
     pub exit_code: Option<i32>,
@@ -341,7 +342,7 @@ enum Internal {
         token: u64,
     },
     /// Listening ports by process group, from [`poll_ports`].
-    Ports(HashMap<i32, Vec<u16>>),
+    Ports(HashMap<i32, Vec<Port>>),
 }
 
 /// Aborts a running `ready_when` poller when dropped.
@@ -1558,6 +1559,7 @@ async fn poll_ports(
     mut pgids: tokio_watch::Receiver<Vec<i32>>,
     tx: mpsc::UnboundedSender<Internal>,
 ) {
+    let mut scanner = Scanner::default();
     loop {
         let groups = pgids.borrow_and_update().clone();
         if groups.is_empty() {
@@ -1566,7 +1568,7 @@ async fn poll_ports(
             }
             continue;
         }
-        let Some(found) = crate::ports::scan(&groups).await else {
+        let Some(found) = scanner.scan(&groups).await else {
             return;
         };
         if tx.send(Internal::Ports(found)).is_err() {

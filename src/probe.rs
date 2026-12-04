@@ -12,6 +12,7 @@ use tokio::time::timeout;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const CMD_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_BODY: usize = 1 << 20;
 
 pub async fn check(
     probe: &Probe,
@@ -47,14 +48,9 @@ async fn http_ok(url: &str) -> bool {
     let Some((host, path)) = split_url(url) else {
         return false;
     };
-    let Ok(Ok(mut stream)) = timeout(CONNECT_TIMEOUT, TcpStream::connect(host.as_str())).await
-    else {
+    let Some(mut stream) = send_get(&host, &path).await else {
         return false;
     };
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(req.as_bytes()).await.is_err() {
-        return false;
-    }
     let mut head = [0u8; 32];
     let mut n = 0;
     while n < 12 {
@@ -68,6 +64,47 @@ async fn http_ok(url: &str) -> bool {
         .ok()
         .and_then(|s| s.parse::<u16>().ok());
     matches!(status, Some(200..=399))
+}
+
+/// A plain-HTTP GET of `path` from `host` (`host:port`): the status and body. Reads up to
+/// `Content-Length` (some servers, like Node's inspector, keep the connection open) or until
+/// the server closes it, capped at 1 MiB; callers bound the time.
+pub async fn http_get(host: &str, path: &str) -> Option<(u16, String)> {
+    let mut stream = send_get(host, path).await?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = stream.read(&mut chunk).await.ok()?;
+        buf.extend_from_slice(&chunk[..n]);
+        if n == 0 || buf.len() > MAX_BODY || body_complete(&buf) {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let status = text.get(9..12)?.parse().ok()?;
+    let (_, body) = text.split_once("\r\n\r\n")?;
+    Some((status, body.to_string()))
+}
+
+fn body_complete(response: &[u8]) -> bool {
+    let Some(end) = response.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&response[..end]).to_ascii_lowercase();
+    head.lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .is_some_and(|len| response.len() >= end + 4 + len)
+}
+
+async fn send_get(host: &str, path: &str) -> Option<TcpStream> {
+    let mut stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(host))
+        .await
+        .ok()?
+        .ok()?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.ok()?;
+    Some(stream)
 }
 
 /// `http://host[:port]/path` -> (`host:port`, `/path`).
