@@ -65,6 +65,18 @@ async fn rest_and_websocket() {
     assert!(html.contains("<title>procgraph</title>"));
     assert_eq!(http(&addr, "GET", "/app.js").await.0, 200);
     assert_eq!(http(&addr, "GET", "/app.css").await.0, 200);
+    assert_eq!(http(&addr, "GET", "/router.js").await.0, 200);
+    for path in ["/graph", "/resources", "/tasks/api", "/tasks/a%2Fb%3Ac/details"] {
+        let (code, html) = http(&addr, "GET", path).await;
+        assert_eq!(code, 200, "{path}");
+        assert!(html.contains("<title>procgraph</title>"), "{path}");
+    }
+    for path in ["/edit", "/edit/tasks/api?view=yaml", "/edit/settings"] {
+        let (code, html) = http(&addr, "GET", path).await;
+        assert_eq!(code, 200, "{path}");
+        assert!(html.contains("<title>procgraph config</title>"), "{path}");
+    }
+    assert_eq!(http(&addr, "GET", "/nope").await.0, 404);
 
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/events"))
         .await

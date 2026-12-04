@@ -1,6 +1,7 @@
 import { ConfigDoc, envValue } from '/config-doc.js';
 import { drawGraph } from '/graph.js';
 import { yamlTokens } from '/highlight.js';
+import { formatEditor, navigate, parseEditor } from '/router.js';
 import {
   DURATION,
   GLOBAL_FIELDS,
@@ -288,13 +289,31 @@ function renderNav() {
   }
 }
 
-function select(section, key = null, field = null) {
-  state.sel = { section, key };
-  const hash = key ? `#${section}/${encodeURIComponent(key)}` : `#${section}`;
-  history.replaceState(null, '', hash);
+/** `nav`: 'push' adds a history entry, 'replace' updates the current one, null leaves the URL alone. */
+function syncUrl(nav) {
+  if (nav) navigate(formatEditor({ ...state.sel, view: state.view }), { replace: nav === 'replace' });
+}
+
+function applyRoute(route) {
+  const { section, key } = route;
+  state.sel = section
+    ? { section, key: key !== null && state.doc.keys([section]).includes(key) ? key : null }
+    : { section: 'tasks', key: state.doc.keys(['tasks'])[0] ?? null };
+  setView(state.doc.editable ? route.view : 'yaml', null);
+}
+
+function onPopState() {
+  applyRoute(parseEditor(location));
   renderNav();
-  if (state.view !== 'form') setView('form');
+  syncUrl('replace');
+}
+
+function select(section, key = null, field = null, nav = 'push') {
+  state.sel = { section, key };
+  renderNav();
+  if (state.view !== 'form') setView('form', null);
   else renderForm();
+  syncUrl(nav);
   if (field) {
     const f = document.querySelector(`.field[data-key="${CSS.escape(field)}"]`);
     if (f) {
@@ -394,7 +413,7 @@ function renderItem(form, section, key) {
     apply((d) => ({ tasks: d.renameTask, targets: d.renameTarget, profiles: d.renameProfile })[section].call(d, key, to));
     if (doc.keys([section]).includes(to)) {
       if (refs.length) toast(`Renamed; updated ${refs.length} reference${refs.length === 1 ? '' : 's'}`);
-      select(section, to);
+      select(section, to, null, 'replace');
     } else {
       name.value = key;
     }
@@ -413,7 +432,7 @@ function renderItem(form, section, key) {
     }
     if ((await ask(`Delete ${key}`, body, [['', 'Cancel'], ['delete', 'Delete', 'danger']])) !== 'delete') return;
     apply((d) => ({ tasks: d.deleteTask, targets: d.deleteTarget, profiles: d.deleteProfile })[section].call(d, key));
-    select(section, null);
+    select(section, null, null, 'replace');
   };
   const duplicate = () => {
     const to = doc.uniqueKey([section], `${key}-copy`);
@@ -921,8 +940,9 @@ function matrixEditor(ctx) {
 
 // ---------- YAML view ----------
 
-function setView(view) {
+function setView(view, nav = 'push') {
   state.view = view;
+  syncUrl(nav);
   for (const b of document.querySelectorAll('[role="tab"]')) b.setAttribute('aria-selected', String(b.dataset.view === view));
   $('#form').hidden = view !== 'form';
   $('#yaml').hidden = view !== 'yaml';
@@ -1179,6 +1199,7 @@ function wire() {
       save({ applyRun: e.shiftKey && state.file.live });
     }
   });
+  window.addEventListener('popstate', onPopState);
   window.addEventListener('beforeunload', (e) => {
     if (dirty()) {
       e.preventDefault();
@@ -1194,10 +1215,8 @@ async function init() {
   state.saved = f.exists ? f.text : '';
   state.version = f.version;
   state.doc = new ConfigDoc(f.text);
-  const [section, key] = decodeURIComponent(location.hash.slice(1)).split('/');
-  if (['tasks', 'targets', 'profiles', 'settings'].includes(section)) state.sel = { section, key: key || null };
-  else state.sel = { section: 'tasks', key: state.doc.keys(['tasks'])[0] ?? null };
-  setView(state.doc.editable ? 'form' : 'yaml');
+  applyRoute(parseEditor(location));
+  syncUrl('replace');
   renderAll();
 }
 
