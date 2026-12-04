@@ -104,8 +104,11 @@ pub struct TaskStatus {
 pub struct RunStatus {
     /// Every root task of the selection is satisfied.
     pub ready: bool,
+    /// When `ready` last became true (epoch ms).
+    pub ready_at: Option<u64>,
     /// Set once nothing is left to run and nothing is being watched: `Some(success)`.
     pub finished: Option<bool>,
+    pub finished_at: Option<u64>,
     pub shutting_down: bool,
     /// All processes have exited after a shutdown.
     pub stopped: bool,
@@ -1266,11 +1269,15 @@ impl Supervisor {
             }
         }
         let plan = &self.plan;
-        self.run_status.ready = !plan.roots.is_empty()
+        let ready = !plan.roots.is_empty()
             && plan
                 .roots
                 .iter()
                 .all(|&r| self.rt[r].status.state.satisfied());
+        if ready != self.run_status.ready {
+            self.run_status.ready = ready;
+            self.run_status.ready_at = ready.then(now_ms);
+        }
         if self.run_status.finished.is_none() && !self.shutting_down {
             let active = self
                 .rt
@@ -1286,6 +1293,7 @@ impl Supervisor {
                     r.wanted && matches!(r.status.state, TaskState::Failed | TaskState::Blocked)
                 });
                 self.run_status.finished = Some(ok);
+                self.run_status.finished_at = Some(now_ms());
             }
         }
         let mut view = self.shared.view.write().unwrap();
@@ -1371,6 +1379,7 @@ impl Supervisor {
         }
 
         self.run_status.finished = None;
+        self.run_status.finished_at = None;
         self.published = self.rt.iter().map(|r| r.status.clone()).collect();
         {
             let mut view = self.shared.view.write().unwrap();

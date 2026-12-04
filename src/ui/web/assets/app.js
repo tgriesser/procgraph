@@ -687,6 +687,24 @@ async function loadMetrics() {
   if (state.tab === 'resources') renderResources();
 }
 
+/** Moments worth marking on the Resources charts: when the selection came up and when it ended. */
+function usageMarkers() {
+  if (state.selected === 'all') {
+    const { run } = state;
+    return [
+      run.ready_at && { t: run.ready_at, label: 'Ready' },
+      run.finished_at && { t: run.finished_at, label: run.finished ? 'All finished' : 'Finished with failures', fail: !run.finished },
+    ].filter(Boolean);
+  }
+  const st = state.statuses[state.selected];
+  if (!st?.started_at) return [];
+  const ended = st.ended_at && !['running', 'ready', 'stopping', 'restarting'].includes(st.state);
+  return [
+    st.ready_at >= st.started_at && { t: st.ready_at, label: 'Ready' },
+    ended && st.ended_at >= st.started_at && { t: st.ended_at, label: label(st.state).replace(/^./, (c) => c.toUpperCase()), fail: st.state === 'failed' },
+  ].filter(Boolean);
+}
+
 function renderResources() {
   const pane = $('#tab-resources');
   if (!state.metrics) {
@@ -708,6 +726,7 @@ function renderResources() {
   drawUsage(pane, {
     history: state.metrics,
     tasks,
+    markers: usageMarkers(),
     total: state.selected === 'all',
     onSelect: (name) => select(state.plan.tasks.find((t) => t.name === name).id),
   });
