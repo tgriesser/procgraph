@@ -247,10 +247,15 @@ body.resizing { cursor: col-resize; user-select: none; }
 .menu .btn[data-active] { color: var(--accent); }
 .menu-pop {
   position: absolute; top: calc(100% + 4px); left: 0; z-index: 10;
-  min-width: 200px; max-height: 60vh; overflow-y: auto; padding: 4px;
+  display: flex; flex-direction: column;
+  min-width: 220px; max-height: 60vh; padding: 4px;
   background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
   box-shadow: 0 6px 24px rgb(0 0 0 / 0.18);
 }
+.menu-search { padding: 2px 2px 4px; }
+.log-tools .menu-search input[type="search"] { width: 100%; }
+.menu-list { overflow-y: auto; min-height: 0; }
+.menu-none { color: var(--muted); padding: 4px 8px; font-size: 12px; }
 .menu-pop label {
   display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 5px;
   cursor: pointer; white-space: nowrap; font: 12.5px var(--mono); color: var(--c);

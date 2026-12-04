@@ -500,11 +500,10 @@ function renderStreams() {
   const btn = $('#streams-btn');
   btn.textContent = n ? `Tasks · ${n} hidden` : 'Tasks';
   btn.toggleAttribute('data-active', n > 0);
-  for (const box of $('#streams-pop').querySelectorAll('input')) box.checked = !state.hidden.has(box.value);
+  for (const box of $('#streams-pop').querySelectorAll('input[type="checkbox"]')) box.checked = !state.hidden.has(box.value);
 }
 
 function openStreams() {
-  const all = state.plan.tasks.map((t) => t.name);
   const rows = state.plan.layers.flat().map((id) => {
     const { name } = state.plan.tasks[id];
     return el(
@@ -514,16 +513,41 @@ function openStreams() {
       name,
     );
   });
-  const foot = el(
-    'div',
-    { class: 'menu-foot' },
-    el('button', { class: 'btn ghost', type: 'button', onclick: () => setHidden(all, false) }, 'Show all'),
-    el('button', { class: 'btn ghost', type: 'button', onclick: () => setHidden(all, true) }, 'Hide all'),
+  const none = el('div', { class: 'menu-none', hidden: true }, 'No matching tasks');
+  const shown = () => rows.filter((r) => !r.hidden).map((r) => r.firstChild.value);
+  const showBtn = el('button', { class: 'btn ghost', type: 'button', onclick: () => setHidden(shown(), false) }, 'Show all');
+  const hideBtn = el('button', { class: 'btn ghost', type: 'button', onclick: () => setHidden(shown(), true) }, 'Hide all');
+  const search = el('input', {
+    type: 'search',
+    placeholder: 'Filter tasks',
+    autocomplete: 'off',
+    spellcheck: 'false',
+    'aria-label': 'Filter tasks',
+    oninput: () => {
+      const q = search.value.trim().toLowerCase();
+      for (const r of rows) r.hidden = !!q && !r.firstChild.value.toLowerCase().includes(q);
+      const n = shown().length;
+      none.hidden = n > 0;
+      showBtn.textContent = q ? 'Show matching' : 'Show all';
+      hideBtn.textContent = q ? 'Hide matching' : 'Hide all';
+      showBtn.disabled = hideBtn.disabled = n === 0;
+    },
+    onkeydown: (e) => {
+      if (e.key !== 'Escape' || !search.value) return;
+      search.value = '';
+      search.dispatchEvent(new Event('input'));
+      e.stopPropagation();
+    },
+  });
+  $('#streams-pop').replaceChildren(
+    el('div', { class: 'menu-search' }, search),
+    el('div', { class: 'menu-list' }, ...rows, none),
+    el('div', { class: 'menu-foot' }, showBtn, hideBtn),
   );
-  $('#streams-pop').replaceChildren(...rows, foot);
   $('#streams-pop').hidden = false;
   $('#streams-btn').setAttribute('aria-expanded', 'true');
   renderStreams();
+  search.focus();
 }
 
 function closeStreams() {
