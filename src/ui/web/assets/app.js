@@ -70,6 +70,19 @@ function el(tag, attrs = {}, ...children) {
   return node;
 }
 
+const URL_RE = /\bhttps?:\/\/[^\s<>"']*[^\s<>"'.,;:!?)\]]/g;
+
+function linkify(text) {
+  const out = [];
+  let last = 0;
+  for (const m of text.matchAll(URL_RE)) {
+    out.push(text.slice(last, m.index), el('a', { href: m[0], target: '_blank', rel: 'noopener' }, m[0]));
+    last = m.index + m[0].length;
+  }
+  out.push(text.slice(last));
+  return out;
+}
+
 // ---------- ANSI → HTML ----------
 
 const SGR = /\x1b\[([0-9;?]*)([A-Za-z])/g;
@@ -179,7 +192,7 @@ function renderBanner() {
   else if (run.finished === false) { text = '✗ Finished with failures'; kind = 'fail'; }
   else if (run.ready) text = `✓ ${state.plan.ready_message || 'Ready'}`;
   b.hidden = !text;
-  b.textContent = text;
+  b.replaceChildren(...linkify(text));
   b.dataset.kind = kind;
   $('#stop-all').disabled = !!(run.shutting_down || run.stopped);
 }
