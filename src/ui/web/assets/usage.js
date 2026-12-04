@@ -285,7 +285,13 @@ try {
  * `tasks`: [{ name, color, samples: ({cpu, rss}|null)[] }] aligned with `history.times`.
  * `total`: whether to add a Total line and a legend (the all-tasks view).
  */
-export function drawUsage(pane, { history, tasks, total, onSelect }) {
+export function drawUsage(pane, opts) {
+  const top = pane.scrollTop;
+  render(pane, opts);
+  pane.scrollTop = top;
+}
+
+function render(pane, { history, tasks, total, onSelect }) {
   pane.textContent = '';
   const { times } = history;
   const many = total && tasks.length > 1;
