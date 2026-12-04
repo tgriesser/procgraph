@@ -697,7 +697,12 @@ function renderResources() {
   const tasks = ids
     .map((id) => {
       const { name } = state.plan.tasks[id];
-      return { name, color: TASK_COLORS[id % TASK_COLORS.length], samples: state.metrics.tasks[name] };
+      return {
+        name,
+        color: TASK_COLORS[id % TASK_COLORS.length],
+        finished: SETTLED.has(state.statuses[id]?.state),
+        samples: state.metrics.tasks[name],
+      };
     })
     .filter((t) => t.samples);
   drawUsage(pane, {

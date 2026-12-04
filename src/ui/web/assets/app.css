@@ -352,8 +352,21 @@ body.resizing { cursor: col-resize; user-select: none; }
 .tip-val { font-variant-numeric: tabular-nums; color: var(--text); }
 .tip-more { color: var(--muted); margin-top: 3px; }
 .sw { width: 10px; height: 3px; border-radius: 2px; flex: none; display: inline-block; }
+.resources.split { display: flex; flex-direction: column; }
+.resources.split > * { flex: none; }
+.resources.split > .seg { align-self: flex-start; }
+.resources.split > .usage-table { flex: 0 1 auto; min-height: 160px; overflow: auto; max-width: 760px; }
 .usage-legend { border-collapse: collapse; font-size: 12px; width: 100%; max-width: 760px; font-variant-numeric: tabular-nums; }
 .usage-legend th { text-align: right; color: var(--muted); font-weight: 500; padding: 4px 10px; border-bottom: 1px solid var(--border); }
+.usage-tools { display: flex; align-items: center; gap: 10px; font-size: 12px; margin-bottom: 6px; }
+.usage-count { color: var(--faint); }
+.usage-legend .sort { background: none; border: 0; padding: 0; font: inherit; color: inherit; cursor: pointer; white-space: nowrap; }
+.usage-legend .sort:hover, .usage-legend .sort.active { color: var(--text); }
+.usage-legend .sort span::after { content: "↓"; margin-left: 3px; }
+.usage-legend th[aria-sort="ascending"] .sort span::after { content: "↑"; }
+.usage-legend tr.finished .link { color: var(--muted); }
+.usage-legend td.usage-none { text-align: left; color: var(--muted); padding: 10px 0; }
+.usage-table .usage-legend th { position: sticky; top: 0; z-index: 1; background: var(--bg); border-bottom: 0; box-shadow: inset 0 -1px var(--border); }
 .usage-legend td { text-align: right; padding: 4px 10px; border-bottom: 1px solid var(--border); }
 .usage-legend th:first-child, .usage-legend td:first-child { text-align: left; padding-left: 0; }
 .usage-legend tr:hover td { background: var(--panel-2); }
