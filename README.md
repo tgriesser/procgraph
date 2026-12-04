@@ -275,7 +275,9 @@ Keys: `j/k` select, `a` all output, `/` search, `r` restart, `1/2/3/4` switch ta
 
 **Resource usage** is sampled once a second for each task's whole process tree: the task's
 process plus everything it started, found by following parent pids. CPU is a percentage of
-one core, so a task that keeps two cores busy shows 200%. Memory is resident memory (RSS).
+one core, so a task that keeps two cores busy shows 200%, and all tasks together can reach
+100% × the number of cores (shown next to the totals). It's measured from each process's
+cumulative CPU time over the wall time between samples. Memory is resident memory (RSS).
 The TUI shows both next to each task, with totals in the header. Sampling starts when a UI
 first asks for it: right away in the TUI, and when the dashboard is first opened otherwise.
 A process that daemonizes (detaches and is reparented to init) is no longer counted.

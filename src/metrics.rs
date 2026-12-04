@@ -10,7 +10,7 @@ use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::sync::broadcast;
 
@@ -33,6 +33,8 @@ pub struct History {
     pub interval_ms: u64,
     /// Samples kept before the oldest is dropped.
     pub capacity: usize,
+    /// Logical CPUs on this machine: the most CPU% all tasks together can reach is 100× this.
+    pub cores: usize,
     pub times: VecDeque<u64>,
     /// Keyed by task name, so a series survives a reload that renumbers tasks.
     pub tasks: IndexMap<String, VecDeque<Option<Usage>>>,
@@ -43,6 +45,7 @@ impl Default for History {
         History {
             interval_ms: INTERVAL.as_millis() as u64,
             capacity: HISTORY,
+            cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
             times: VecDeque::new(),
             tasks: IndexMap::new(),
         }
@@ -120,29 +123,24 @@ impl Metrics {
     }
 
     async fn run(self: Arc<Self>, source: Source) {
-        let Ok(mut sys) = System::new() else {
+        let Some(mut sampler) = Sampler::new() else {
             return;
         };
         let mut tick = tokio::time::interval(INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // CPU usage is a delta between refreshes, so the first one only primes it.
-        let mut primed = false;
         loop {
             tick.tick().await;
             let Some(tasks) = source() else { break };
             let Ok((s, usage)) = tokio::task::spawn_blocking(move || {
-                let usage = sample(&mut sys, &tasks);
-                (sys, usage)
+                let usage = sampler.sample(&tasks);
+                (sampler, usage)
             })
             .await
             else {
                 break;
             };
-            sys = s;
-            if !primed {
-                primed = true;
-                continue;
-            }
+            sampler = s;
+            let Some(usage) = usage else { continue };
             let sample = Sample {
                 t: now_ms(),
                 tasks: usage,
@@ -153,15 +151,63 @@ impl Metrics {
     }
 }
 
-fn sample(sys: &mut System, tasks: &[(String, Option<u32>)]) -> IndexMap<String, Usage> {
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing()
-            .with_cpu()
-            .with_memory()
-            .without_tasks(),
-    );
+/// CPU is computed here from each process's cumulative CPU time over the measured wall time,
+/// not taken from `Process::cpu_usage`: on macOS that keeps its last nonzero value while a
+/// process is idle, so idle processes kept reporting their last burst.
+struct Sampler {
+    sys: System,
+    /// Cumulative CPU milliseconds per process at the last refresh.
+    cpu_ms: HashMap<Pid, u64>,
+    at: Option<Instant>,
+}
+
+impl Sampler {
+    fn new() -> Option<Sampler> {
+        Some(Sampler {
+            sys: System::new().ok()?,
+            cpu_ms: HashMap::new(),
+            at: None,
+        })
+    }
+
+    /// Usage per task with a live process; `None` on the first call, which only sets the
+    /// baseline for CPU deltas.
+    fn sample(&mut self, tasks: &[(String, Option<u32>)]) -> Option<IndexMap<String, Usage>> {
+        self.sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .with_cpu()
+                .with_memory()
+                .without_tasks(),
+        );
+        let now = Instant::now();
+        let elapsed_ms = self
+            .at
+            .replace(now)
+            .map(|at| (now - at).as_secs_f64() * 1000.0);
+        let prev = std::mem::take(&mut self.cpu_ms);
+        let mut cpu = HashMap::with_capacity(prev.len());
+        for (&pid, process) in self.sys.processes() {
+            let total = process.accumulated_cpu_time();
+            self.cpu_ms.insert(pid, total);
+            if let Some(elapsed_ms) = elapsed_ms {
+                // Every process is refreshed each tick, so one we haven't seen started since
+                // the last sample and all of its CPU time falls in this interval.
+                let used = total.saturating_sub(prev.get(&pid).copied().unwrap_or(0));
+                cpu.insert(pid, (used as f64 / elapsed_ms * 100.0) as f32);
+            }
+        }
+        elapsed_ms?;
+        Some(attribute(&self.sys, tasks, &cpu))
+    }
+}
+
+fn attribute(
+    sys: &System,
+    tasks: &[(String, Option<u32>)],
+    cpu: &HashMap<Pid, f32>,
+) -> IndexMap<String, Usage> {
     let leaders: HashMap<Pid, usize> = tasks
         .iter()
         .enumerate()
@@ -178,7 +224,7 @@ fn sample(sys: &mut System, tasks: &[(String, Option<u32>)]) -> IndexMap<String,
             continue;
         };
         let u = totals[i].get_or_insert_default();
-        u.cpu += process.cpu_usage();
+        u.cpu += cpu.get(&pid).copied().unwrap_or(0.0);
         u.rss += process.memory();
     }
     tasks

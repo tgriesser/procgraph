@@ -238,7 +238,8 @@ export function drawUsage(pane, { history, tasks, total, onSelect }) {
     const st = stats(data[0].values);
     if (st) {
       const what = total && tasks.length > 1 ? 'total ' : '';
-      head.append(div('usage-stats', `${what}now ${st.now === null ? '—' : fmt(st.now)} · peak ${fmt(st.peak)} · avg ${fmt(st.avg)}`));
+      const of = key === 'cpu' && history.cores ? ` · max ${fmtCpu(history.cores * 100)} (${history.cores} cores)` : '';
+      head.append(div('usage-stats', `${what}now ${st.now === null ? '—' : fmt(st.now)} · peak ${fmt(st.peak)} · avg ${fmt(st.avg)}${of}`));
     }
     card.append(head);
     const c = chart(card, { kind: key, times, intervalMs: history.interval_ms, series: data, hover: hovers[key] });
@@ -247,7 +248,7 @@ export function drawUsage(pane, { history, tasks, total, onSelect }) {
     c.show();
   }
   if (!total) {
-    pane.append(div('usage-note', 'CPU is a percentage of one core, summed over the task and every process it started.'));
+    pane.append(div('usage-note', 'CPU is a percentage of one core (100% = one core fully busy), summed over the task and every process it started.'));
     return;
   }
 
@@ -287,5 +288,5 @@ export function drawUsage(pane, { history, tasks, total, onSelect }) {
   legend.append(body);
   pane.append(legend);
   if (focused && tasks.some((t) => t.name === focused)) setFocus(focused);
-  pane.append(div('usage-note', 'CPU is a percentage of one core, summed over each task and every process it started. Hover a row to pick out its lines.'));
+  pane.append(div('usage-note', 'CPU is a percentage of one core (100% = one core fully busy), summed over each task and every process it started. Hover a row to pick out its lines.'));
 }

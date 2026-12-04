@@ -220,7 +220,10 @@ async fn renders_resource_usage() {
     println!("{screen}");
     let row = screen.lines().find(|l| l.contains("server")).unwrap();
     assert!(row.contains(" 12%  140M"), "{row}");
-    assert!(screen.contains("cpu 12% · mem 140M"), "{screen}");
+    assert!(
+        screen.contains(&format!("cpu 12%/{}% · mem 140M", history.cores * 100)),
+        "{screen}"
+    );
 
     let server = app
         .order
