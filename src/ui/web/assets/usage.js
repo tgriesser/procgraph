@@ -280,19 +280,51 @@ try {
   if (localStorage.getItem(MODE_KEY) === 'lines') mode = 'lines';
 } catch {}
 
+const COLUMNS = [
+  { key: 'name', label: 'Task', value: (r) => r.t.name },
+  { key: 'cpu', label: 'CPU', value: (r) => r.cpu?.now, fmt: fmtCpu },
+  { key: 'cpuPeak', label: 'Peak CPU', value: (r) => r.cpu?.peak, fmt: fmtCpu },
+  { key: 'rss', label: 'Memory', value: (r) => r.rss?.now, fmt: fmtBytes },
+  { key: 'rssPeak', label: 'Peak memory', value: (r) => r.rss?.peak, fmt: fmtBytes },
+];
+const SORT_KEY = 'procgraph.usage.sort';
+const HIDE_KEY = 'procgraph.usage.hideFinished';
+let sort = { col: 'rss', dir: 'desc' };
+let hideFinished = false;
+try {
+  const saved = JSON.parse(localStorage.getItem(SORT_KEY));
+  if (COLUMNS.some((c) => c.key === saved?.col) && ['asc', 'desc'].includes(saved.dir)) sort = saved;
+  hideFinished = localStorage.getItem(HIDE_KEY) === '1';
+} catch {}
+
+/** Orders legend rows by the chosen column, keeping missing values last in either direction. */
+function compareRows(a, b) {
+  const col = COLUMNS.find((c) => c.key === sort.col);
+  const va = col.value(a) ?? null;
+  const vb = col.value(b) ?? null;
+  if (va === null || vb === null) return va === vb ? a.t.name.localeCompare(b.t.name) : va === null ? 1 : -1;
+  const d = typeof va === 'string' ? va.localeCompare(vb) : va - vb;
+  return (sort.dir === 'asc' ? d : -d) || a.t.name.localeCompare(b.t.name);
+}
+
 /**
  * Renders the Resources pane.
- * `tasks`: [{ name, color, samples: ({cpu, rss}|null)[] }] aligned with `history.times`.
+ * `tasks`: [{ name, color, finished, samples: ({cpu, rss}|null)[] }] aligned with `history.times`.
  * `total`: whether to add a Total line and a legend (the all-tasks view).
  */
 export function drawUsage(pane, opts) {
   const top = pane.scrollTop;
+  const tableTop = pane.querySelector('.usage-table')?.scrollTop ?? 0;
   render(pane, opts);
   pane.scrollTop = top;
+  const table = pane.querySelector('.usage-table');
+  if (table) table.scrollTop = tableTop;
 }
 
-function render(pane, { history, tasks, total, onSelect }) {
+function render(pane, opts) {
+  const { history, tasks, total, onSelect } = opts;
   pane.textContent = '';
+  pane.classList.remove('split');
   const { times } = history;
   const many = total && tasks.length > 1;
   if (many) {
@@ -307,7 +339,7 @@ function render(pane, { history, tasks, total, onSelect }) {
       b.addEventListener('click', () => {
         mode = value;
         try { localStorage.setItem(MODE_KEY, value); } catch {}
-        drawUsage(pane, { history, tasks, total, onSelect });
+        drawUsage(pane, opts);
       });
       toggle.append(b);
     }
@@ -351,19 +383,61 @@ function render(pane, { history, tasks, total, onSelect }) {
     return;
   }
 
-  const legend = document.createElement('table');
-  legend.className = 'usage-legend';
-  legend.innerHTML = '<thead><tr><th>Task</th><th>CPU</th><th>Peak CPU</th><th>Memory</th><th>Peak memory</th></tr></thead>';
-  const body = document.createElement('tbody');
   const rows = tasks
     .map((t) => ({ t, cpu: stats(t.samples.map((u) => u && u.cpu)), rss: stats(t.samples.map((u) => u && u.rss)) }))
-    .sort((a, b) => (b.rss?.now ?? -1) - (a.rss?.now ?? -1));
+    .sort(compareRows);
+  const shown = hideFinished ? rows.filter((r) => !r.t.finished) : rows;
+  const redraw = () => drawUsage(pane, opts);
+
+  const tools = div('usage-tools');
+  const hide = document.createElement('label');
+  hide.className = 'toggle';
+  const box = document.createElement('input');
+  box.type = 'checkbox';
+  box.checked = hideFinished;
+  box.addEventListener('change', () => {
+    hideFinished = box.checked;
+    try { localStorage.setItem(HIDE_KEY, hideFinished ? '1' : ''); } catch {}
+    redraw();
+  });
+  hide.append(box, 'Hide finished tasks');
+  tools.append(hide);
+  const finished = rows.length - rows.filter((r) => !r.t.finished).length;
+  if (finished) tools.append(div('usage-count', hideFinished ? `${finished} hidden` : `${finished} finished`));
+  pane.append(tools);
+
+  const legend = document.createElement('table');
+  legend.className = 'usage-legend';
+  const head = document.createElement('tr');
+  for (const col of COLUMNS) {
+    const th = document.createElement('th');
+    const active = sort.col === col.key;
+    if (active) th.setAttribute('aria-sort', sort.dir === 'asc' ? 'ascending' : 'descending');
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = active ? 'sort active' : 'sort';
+    b.textContent = col.label;
+    if (active) b.append(document.createElement('span'));
+    b.addEventListener('click', () => {
+      sort = active
+        ? { col: col.key, dir: sort.dir === 'asc' ? 'desc' : 'asc' }
+        : { col: col.key, dir: col.key === 'name' ? 'asc' : 'desc' };
+      try { localStorage.setItem(SORT_KEY, JSON.stringify(sort)); } catch {}
+      redraw();
+    });
+    th.append(b);
+    head.append(th);
+  }
+  legend.createTHead().append(head);
+  const body = document.createElement('tbody');
   const setFocus = (name) => {
     focused = name;
     for (const c of charts) for (const [n, p] of c.paths) p.classList.toggle('dim', name !== null && n !== name && n !== 'Total');
   };
-  for (const { t, cpu, rss } of rows) {
+  for (const r of shown) {
+    const { t } = r;
     const tr = document.createElement('tr');
+    if (t.finished) tr.className = 'finished';
     const name = document.createElement('td');
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -374,18 +448,31 @@ function render(pane, { history, tasks, total, onSelect }) {
     btn.addEventListener('click', () => onSelect(t.name));
     name.append(btn);
     tr.append(name);
-    const cell = (v, f) => {
+    for (const col of COLUMNS.slice(1)) {
       const td = document.createElement('td');
-      td.textContent = v === null || v === undefined ? '—' : f(v);
-      return td;
-    };
-    tr.append(cell(cpu?.now, fmtCpu), cell(cpu?.peak, fmtCpu), cell(rss?.now, fmtBytes), cell(rss?.peak, fmtBytes));
+      const v = col.value(r);
+      td.textContent = v === null || v === undefined ? '—' : col.fmt(v);
+      tr.append(td);
+    }
     tr.addEventListener('pointerenter', () => setFocus(t.name));
     tr.addEventListener('pointerleave', () => setFocus(null));
     body.append(tr);
   }
+  if (!shown.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = COLUMNS.length;
+    td.className = 'usage-none';
+    td.textContent = 'No running tasks.';
+    tr.append(td);
+    body.append(tr);
+  }
   legend.append(body);
-  pane.append(legend);
+  const scroller = div('usage-table');
+  scroller.append(legend);
+  pane.append(scroller);
+  // Fixed charts above a table that scrolls on its own, so hovering rows keeps their bands in view.
+  pane.classList.add('split');
   if (focused && tasks.some((t) => t.name === focused)) setFocus(focused);
   pane.append(div('usage-note', `CPU is a percentage of one core (100% = one core fully busy), summed over each task and every process it started. Hover a row to pick out its ${stacked ? 'bands' : 'lines'}.`));
 }
