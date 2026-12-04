@@ -61,8 +61,9 @@ function yScale(peak, kind) {
  * `series`: [{ name, color, values: (number|null)[], dashed? }] aligned with `times`.
  * `stacked`: draw each series as a band on top of the previous ones, so the top edge is the
  * total (`total` holds those sums for the tooltip).
+ * `markers`: [{ t, label, fail? }] drawn as dotted vertical lines.
  */
-function chart(card, { kind, times, intervalMs, series, hover, stacked, total }) {
+function chart(card, { kind, times, intervalMs, series, hover, stacked, total, markers = [] }) {
   const fmt = kind === 'cpu' ? fmtCpu : fmtBytes;
   const labeled = series.length > 1 && series.length <= LABEL_MAX;
   const bands = stacked ? stack(series, times.length) : null;
@@ -139,6 +140,20 @@ function chart(card, { kind, times, intervalMs, series, hover, stacked, total })
     const label = svg('text', { class: 'end-label', x: m.left + w + 8, y: Math.min(e.y, m.top + h) + 4 });
     label.textContent = e.s.name;
     root.append(label);
+  }
+
+  let prev = null;
+  for (const mk of markers.filter((mk) => mk.t >= start && mk.t <= end).sort((a, b) => a.t - b.t)) {
+    const px = x(mk.t);
+    const cls = mk.fail ? ' fail' : '';
+    root.append(svg('line', { class: `marker${cls}`, x1: px, x2: px, y1: m.top, y2: m.top + h }));
+    // Markers close together (a one-shot run is ready and finished at once) keep only the later label.
+    if (prev && px - prev.px < 90) prev.text.remove();
+    const right = px > m.left + w - 90;
+    const text = svg('text', { class: `marker-label${cls}`, x: right ? px - 5 : px + 5, y: m.top + 10, 'text-anchor': right ? 'end' : 'start' });
+    text.textContent = mk.label;
+    root.append(text);
+    prev = { px, text };
   }
 
   const cross = svg('line', { class: 'cross', y1: m.top, y2: m.top + h, visibility: 'hidden' });
@@ -311,6 +326,7 @@ function compareRows(a, b) {
  * Renders the Resources pane.
  * `tasks`: [{ name, color, finished, samples: ({cpu, rss}|null)[] }] aligned with `history.times`.
  * `total`: whether to add a Total line and a legend (the all-tasks view).
+ * `markers`: [{ t, label, fail? }] moments to mark on both charts.
  */
 export function drawUsage(pane, opts) {
   const top = pane.scrollTop;
@@ -322,7 +338,7 @@ export function drawUsage(pane, opts) {
 }
 
 function render(pane, opts) {
-  const { history, tasks, total, onSelect } = opts;
+  const { history, tasks, total, markers, onSelect } = opts;
   pane.textContent = '';
   pane.classList.remove('split');
   const { times } = history;
@@ -373,7 +389,7 @@ function render(pane, opts) {
       head.append(div('usage-stats', `${what}now ${st.now === null ? '—' : fmt(st.now)} · peak ${fmt(st.peak)} · avg ${fmt(st.avg)}${of}`));
     }
     card.append(head);
-    const c = chart(card, { kind: key, times, intervalMs: history.interval_ms, series: data, hover: hovers[key], stacked, total: totals });
+    const c = chart(card, { kind: key, times, intervalMs: history.interval_ms, series: data, hover: hovers[key], stacked, total: totals, markers });
     card.append(c.plot);
     charts.push(c);
     c.show();
