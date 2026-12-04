@@ -1,3 +1,4 @@
+pub mod picker;
 pub mod plain;
 pub mod tui;
 pub mod web;

@@ -264,3 +264,37 @@ fn ready_when_checks_resolve_and_validate() {
         err("tasks:\n  a: { ready_when: { tcp: '1', cmd: 'true' } }\n").contains("exactly one")
     );
 }
+
+#[test]
+fn choices_list_targets_groups_then_tasks() {
+    use plan::ChoiceKind::*;
+    let (_d, c) = cfg(r#"
+tasks:
+  clean: { cmd: rm -rf out, description: Wipe output }
+  compile:
+    matrix: { pkg: [server, common] }
+    cmd: |
+      tsc -p ${pkg}
+      echo done
+targets:
+  dev: { description: Local development, tasks: [compile] }
+  build: [clean, compile]
+"#);
+    let got: Vec<_> = plan::choices(&c)
+        .unwrap()
+        .into_iter()
+        .map(|c| (c.kind, c.name, c.detail))
+        .collect();
+    let s = |v: &str| v.to_string();
+    assert_eq!(
+        got,
+        vec![
+            (Target, s("dev"), s("Local development")),
+            (Target, s("build"), s("clean, compile")),
+            (Group, s("compile"), s("compile:server, compile:common")),
+            (Task, s("clean"), s("Wipe output")),
+            (Task, s("compile:server"), s("tsc -p server")),
+            (Task, s("compile:common"), s("tsc -p common")),
+        ]
+    );
+}
