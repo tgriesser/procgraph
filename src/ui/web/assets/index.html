@@ -54,6 +54,10 @@
         </div>
         <div class="spacer"></div>
         <div class="log-tools" id="log-tools">
+          <div class="menu" id="streams" hidden>
+            <button class="btn ghost" id="streams-btn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="streams-pop" title="Choose which tasks appear in All output">Tasks</button>
+            <div class="menu-pop" id="streams-pop" role="group" aria-label="Tasks shown in All output" hidden></div>
+          </div>
           <input id="search" type="search" placeholder="Search output  /" autocomplete="off" spellcheck="false">
           <label class="toggle"><input type="checkbox" id="follow" checked> Follow</label>
           <button class="btn ghost" id="clear" title="Clear this task's stored output">Clear</button>
