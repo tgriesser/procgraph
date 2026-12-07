@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const PER_TASK_CAPACITY: usize = 10_000;
 const ALL_CAPACITY: usize = 20_000;
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Stream {
     Stdout,
@@ -100,6 +100,23 @@ impl LogStore {
             matching[start..end].iter().map(|l| (*l).clone()).collect(),
             total,
         )
+    }
+
+    /// How many lines matching `filter` have a seq of at least `seq`.
+    pub fn count_since(
+        &self,
+        task: Option<usize>,
+        seq: u64,
+        filter: &dyn Fn(&LogLine) -> bool,
+    ) -> usize {
+        let inner = self.inner.lock().unwrap();
+        inner.queue(task).map_or(0, |q| {
+            q.iter()
+                .rev()
+                .take_while(|l| l.seq >= seq)
+                .filter(|l| filter(l))
+                .count()
+        })
     }
 
     pub fn clear(&self, task: Option<usize>) {

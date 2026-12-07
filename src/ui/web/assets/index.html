@@ -58,6 +58,11 @@
             <button class="btn ghost" id="streams-btn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="streams-pop" title="Choose which tasks appear in All output">Tasks</button>
             <div class="menu-pop" id="streams-pop" role="group" aria-label="Tasks shown in All output" hidden></div>
           </div>
+          <div class="seg" id="io" role="group" aria-label="Output streams shown">
+            <button type="button" data-io="both" aria-pressed="true" title="Show stdout and stderr">Both</button>
+            <button type="button" data-io="stdout" aria-pressed="false" title="Show only stdout">stdout</button>
+            <button type="button" data-io="stderr" aria-pressed="false" title="Show only stderr">stderr</button>
+          </div>
           <input id="search" type="search" placeholder="Search output  /" autocomplete="off" spellcheck="false">
           <label class="toggle"><input type="checkbox" id="follow" checked> Follow</label>
           <button class="btn ghost" id="clear" title="Clear this task's stored output">Clear</button>
