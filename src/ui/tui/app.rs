@@ -147,7 +147,7 @@ impl App {
             }
             return None;
         }
-        let task = self.selected_task()?;
+        let task = self.selected_task();
         match key.code {
             KeyCode::Char('q') => return self.quit(),
             KeyCode::Down | KeyCode::Char('j') => self.select(1),
@@ -167,9 +167,10 @@ impl App {
                 self.search = None;
                 self.scroll = 0;
             }
-            KeyCode::Char('r') => return Some(Action::Send(Command::Restart(task))),
-            KeyCode::Char('R') => return Some(Action::Send(Command::RestartTree(task))),
+            KeyCode::Char('r') => return task.map(|t| Action::Send(Command::Restart(t))),
+            KeyCode::Char('R') => return task.map(|t| Action::Send(Command::RestartTree(t))),
             KeyCode::Char('s') => {
+                let task = task?;
                 let alive = matches!(
                     snap.statuses[task].state,
                     TaskState::Running

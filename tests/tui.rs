@@ -1,7 +1,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use procgraph::logs::LogStore;
 use procgraph::metrics::{History, Usage};
 use procgraph::ui::tui::{Action, App, Overlay, Snapshot, draw};
-use procgraph::{Command, Config, Engine, Selection, TaskState, plan};
+use procgraph::{Command, Config, Engine, Plan, RunStatus, Selection, TaskState, TaskStatus, plan};
 use ratatui::{Terminal, backend::TestBackend};
 use std::time::Duration;
 
@@ -242,4 +243,289 @@ async fn renders_resource_usage() {
 
     engine.send(Command::ForceShutdown);
     engine.wait_stopped().await;
+}
+
+/// A plan and statuses for driving `App::on_key` without running anything.
+struct Fixture {
+    plan: Plan,
+    statuses: Vec<TaskStatus>,
+    run: RunStatus,
+    logs: LogStore,
+}
+
+impl Fixture {
+    fn new() -> Fixture {
+        Fixture::with(YAML)
+    }
+
+    fn with(yaml: &str) -> Fixture {
+        let base = std::env::temp_dir();
+        let cfg = Config::from_str(yaml, base.join("procgraph.yaml"), base).unwrap();
+        let plan = plan::resolve(&cfg, &Selection::default()).unwrap();
+        let n = plan.tasks.len();
+        Fixture {
+            statuses: (0..n).map(|_| status(TaskState::Running)).collect(),
+            logs: LogStore::new(n),
+            run: RunStatus::default(),
+            plan,
+        }
+    }
+
+    fn snap(&self) -> Snapshot<'_> {
+        Snapshot {
+            plan: &self.plan,
+            statuses: &self.statuses,
+            run: &self.run,
+            logs: &self.logs,
+            metrics: None,
+        }
+    }
+
+    fn app(&self) -> App {
+        App::new(&self.plan, None)
+    }
+}
+
+fn status(state: TaskState) -> TaskStatus {
+    TaskStatus {
+        state,
+        pid: None,
+        ports: vec![],
+        runs: 0,
+        restarts: 0,
+        exit_code: None,
+        started_at: None,
+        ready_at: None,
+        ended_at: None,
+        message: None,
+    }
+}
+
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
+fn chars(app: &mut App, snap: &Snapshot, text: &str) {
+    for c in text.chars() {
+        assert_eq!(app.on_key(key(KeyCode::Char(c)), snap), None);
+    }
+}
+
+#[test]
+fn search_input_editing() {
+    let fx = Fixture::new();
+    let snap = fx.snap();
+    let mut app = fx.app();
+
+    app.on_key(key(KeyCode::Char('/')), &snap);
+    // While typing, command keys are text: no quit, restart or reload.
+    chars(&mut app, &snap, "qrx");
+    assert_eq!(app.on_key(ctrl('r'), &snap), None);
+    assert_eq!(app.input.as_deref(), Some("qrxr"));
+    app.on_key(key(KeyCode::Backspace), &snap);
+    app.on_key(key(KeyCode::Backspace), &snap);
+    assert_eq!(app.input.as_deref(), Some("qr"));
+    app.on_key(key(KeyCode::Left), &snap);
+    assert_eq!(app.input.as_deref(), Some("qr"), "other keys are ignored");
+    app.scroll = 5;
+    app.on_key(key(KeyCode::Enter), &snap);
+    assert_eq!(
+        (app.input.as_deref(), app.search.as_deref()),
+        (None, Some("qr"))
+    );
+    assert_eq!(app.scroll, 0);
+
+    // `/` starts from the current search; Esc abandons the edit and keeps it.
+    app.on_key(key(KeyCode::Char('/')), &snap);
+    assert_eq!(app.input.as_deref(), Some("qr"));
+    chars(&mut app, &snap, "zz");
+    app.on_key(key(KeyCode::Esc), &snap);
+    assert_eq!(
+        (app.input.as_deref(), app.search.as_deref()),
+        (None, Some("qr"))
+    );
+
+    // Submitting an empty search clears it.
+    app.on_key(key(KeyCode::Char('/')), &snap);
+    app.on_key(key(KeyCode::Backspace), &snap);
+    app.on_key(key(KeyCode::Backspace), &snap);
+    app.on_key(key(KeyCode::Backspace), &snap);
+    app.on_key(key(KeyCode::Enter), &snap);
+    assert_eq!(app.search, None);
+
+    // Ctrl-C quits even mid-edit.
+    app.on_key(key(KeyCode::Char('/')), &snap);
+    assert_eq!(app.on_key(ctrl('c'), &snap), Some(Action::Quit));
+    assert!(app.quitting);
+}
+
+#[test]
+fn overlay_keys() {
+    let fx = Fixture::new();
+    let snap = fx.snap();
+    let mut app = fx.app();
+    let press = |app: &mut App, c: KeyCode| {
+        assert_eq!(app.on_key(key(c), &snap), None, "{c:?}");
+        app.overlay
+    };
+
+    assert_eq!(press(&mut app, KeyCode::Char('?')), Overlay::Help);
+    assert_eq!(press(&mut app, KeyCode::Char('?')), Overlay::None);
+    assert_eq!(press(&mut app, KeyCode::Enter), Overlay::Info);
+    assert_eq!(press(&mut app, KeyCode::Char('i')), Overlay::None);
+    assert_eq!(press(&mut app, KeyCode::Char('d')), Overlay::Graph);
+    // With one open, the other overlay keys switch to theirs or close it again.
+    assert_eq!(press(&mut app, KeyCode::Char('?')), Overlay::Help);
+    assert_eq!(press(&mut app, KeyCode::Char('i')), Overlay::Info);
+    assert_eq!(press(&mut app, KeyCode::Char('d')), Overlay::Graph);
+    assert_eq!(press(&mut app, KeyCode::Char('d')), Overlay::None);
+
+    // Arrows still move the selection under an overlay; other keys do nothing.
+    press(&mut app, KeyCode::Char('i'));
+    let n = app.order.len();
+    for (c, want) in [
+        (KeyCode::Down, 1),
+        (KeyCode::Char('j'), 2),
+        (KeyCode::Char('k'), 1),
+        (KeyCode::Up, 0),
+        (KeyCode::Up, n - 1),
+        (KeyCode::Char('r'), n - 1),
+    ] {
+        assert_eq!(press(&mut app, c), Overlay::Info);
+        assert_eq!(app.selected, want, "{c:?}");
+    }
+
+    // `q` and Enter close an overlay instead of quitting or toggling.
+    for close in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Enter] {
+        app.overlay = Overlay::Help;
+        assert_eq!(press(&mut app, close), Overlay::None, "{close:?}");
+    }
+    assert!(!app.quitting);
+}
+
+#[test]
+fn scrolling() {
+    let fx = Fixture::new();
+    let snap = fx.snap();
+    let mut app = fx.app();
+    app.page = 20;
+    let press = |app: &mut App, k: KeyEvent| {
+        assert_eq!(app.on_key(k, &snap), None);
+        app.scroll
+    };
+
+    assert_eq!(press(&mut app, key(KeyCode::PageUp)), 20);
+    assert_eq!(press(&mut app, ctrl('u')), 30);
+    assert_eq!(press(&mut app, ctrl('d')), 20);
+    assert_eq!(press(&mut app, key(KeyCode::PageDown)), 0);
+    assert_eq!(
+        press(&mut app, key(KeyCode::PageDown)),
+        0,
+        "stops at the newest line"
+    );
+    assert_eq!(press(&mut app, ctrl('u')), 10);
+    assert_eq!(press(&mut app, key(KeyCode::End)), 0);
+    assert_eq!(press(&mut app, key(KeyCode::Home)), usize::MAX / 2);
+    assert_eq!(press(&mut app, key(KeyCode::Char('f'))), 0);
+    assert_eq!(
+        app.overlay,
+        Overlay::None,
+        "ctrl-d scrolls rather than opening the graph"
+    );
+
+    // Switching what's shown jumps back to the newest output.
+    for k in [
+        key(KeyCode::Char('a')),
+        key(KeyCode::Tab),
+        key(KeyCode::Down),
+        key(KeyCode::Esc),
+    ] {
+        press(&mut app, key(KeyCode::PageUp));
+        assert_eq!(press(&mut app, k), 0, "{k:?}");
+    }
+}
+
+#[test]
+fn task_commands() {
+    let mut fx = Fixture::new();
+    let mut app = fx.app();
+    let task = app.selected_task().unwrap();
+
+    for state in [
+        TaskState::Running,
+        TaskState::Ready,
+        TaskState::Waiting,
+        TaskState::Restarting,
+    ] {
+        fx.statuses[task] = status(state);
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('s')), &fx.snap()),
+            Some(Action::Send(Command::Stop(task))),
+            "{state:?}"
+        );
+    }
+    for state in [
+        TaskState::Idle,
+        TaskState::Blocked,
+        TaskState::Skipped,
+        TaskState::Succeeded,
+        TaskState::Failed,
+        TaskState::Stopping,
+        TaskState::Stopped,
+    ] {
+        fx.statuses[task] = status(state);
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('s')), &fx.snap()),
+            Some(Action::Send(Command::Start(task))),
+            "{state:?}"
+        );
+    }
+
+    let snap = fx.snap();
+    app.scroll = 7;
+    assert_eq!(
+        app.on_key(key(KeyCode::Char('c')), &snap),
+        Some(Action::ClearLogs(Some(task)))
+    );
+    assert_eq!(app.scroll, 0);
+    app.on_key(key(KeyCode::Char('a')), &snap);
+    assert_eq!(
+        app.on_key(key(KeyCode::Char('c')), &snap),
+        Some(Action::ClearLogs(None)),
+        "the all-tasks view clears everything"
+    );
+    assert_eq!(
+        app.on_key(key(KeyCode::Char('w')), &snap),
+        Some(Action::OpenWeb)
+    );
+    assert_eq!(app.on_key(key(KeyCode::Char('x')), &snap), None);
+    assert!(!app.quitting);
+    assert_eq!(
+        app.on_key(key(KeyCode::Char('q')), &snap),
+        Some(Action::Quit)
+    );
+    assert!(app.quitting);
+}
+
+#[test]
+fn keys_work_with_no_tasks() {
+    let fx = Fixture::with("tasks: {}\ntargets: { default: [] }\n");
+    let snap = fx.snap();
+    let mut app = fx.app();
+    let mut term = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    for c in ['j', 'k', 'f', 'a', '?', '?', 'i', 'i', 'd', 'd'] {
+        assert_eq!(app.on_key(key(KeyCode::Char(c)), &snap), None, "{c}");
+        term.draw(|f| draw(f, &mut app, &snap)).unwrap();
+    }
+    for c in ['s', 'r', 'R'] {
+        assert_eq!(app.on_key(key(KeyCode::Char(c)), &snap), None, "{c}");
+    }
+    assert_eq!(
+        app.on_key(key(KeyCode::Char('w')), &snap),
+        Some(Action::OpenWeb)
+    );
+    assert_eq!(
+        app.on_key(key(KeyCode::Char('q')), &snap),
+        Some(Action::Quit)
+    );
 }

@@ -158,7 +158,7 @@ pub fn resolve_with_env(
     for (i, inst) in instances.iter().enumerate() {
         if let Some(group) = inst.group {
             let entry = index.entry(group).or_default();
-            if entry.len() == 1 && instances[entry[0]].group.is_none() {
+            if entry.iter().any(|&j| instances[j].group != Some(group)) {
                 bail!("task group `{group}` has the same name as a task");
             }
             if !entry.contains(&i) {

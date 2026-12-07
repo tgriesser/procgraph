@@ -316,10 +316,14 @@ fn list(cfg: &Config) -> Result<()> {
         println!("  {:<w$}  {kind}{watch}{deps}{desc}", t.name);
     }
     if !raw.profiles.is_empty() {
-        println!(
-            "\nProfiles: {}",
-            raw.profiles.keys().cloned().collect::<Vec<_>>().join(", ")
-        );
+        println!("\nProfiles:");
+        let w = raw.profiles.keys().map(String::len).max().unwrap_or(0);
+        for (name, p) in &raw.profiles {
+            match &p.description {
+                Some(d) => println!("  {name:<w$}  {d}"),
+                None => println!("  {name}"),
+            }
+        }
     }
     Ok(())
 }

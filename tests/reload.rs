@@ -225,6 +225,13 @@ async fn reload_restarts_only_on_meaningful_changes() {
     assert_eq!(s.changed, ["svc"]);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(r.state("svc"), Some(TaskState::Stopped));
+    assert_eq!(r.pid("svc"), None);
+
+    r.engine.send(Command::Start(r.id("svc").unwrap()));
+    r.until("started with the new command", 10, |r| {
+        r.state("svc") == Some(TaskState::Ready) && r.logs("svc").contains("\nchanged")
+    })
+    .await;
     r.shutdown().await;
 }
 
@@ -296,4 +303,70 @@ targets:
         "shutdown didn't wait for the orphan"
     );
     assert!(gone(pid).await);
+}
+
+#[tokio::test]
+async fn reload_skips_tasks_whose_when_no_longer_holds() {
+    let yaml = |when: &str| {
+        format!(
+            "tasks:\n  once: {{ cmd: echo once{when} }}\n  svc: {{ kind: service, cmd: sleep 60{when} }}\ntargets:\n  default: [once, svc]\n"
+        )
+    };
+    let r = Run::new(&yaml(""));
+    r.until("running", 10, |r| {
+        r.state("once") == Some(TaskState::Succeeded) && r.state("svc") == Some(TaskState::Ready)
+    })
+    .await;
+    let pid = r.pid("svc").unwrap();
+
+    let s = r.reload(&yaml(", when: { file_exists: missing }")).await;
+    assert_eq!(s.changed, ["once", "svc"]);
+    // The finished oneshot is skipped right away; the service once its process has stopped.
+    assert_eq!(r.state("once"), Some(TaskState::Skipped));
+    r.until("svc skipped", 10, |r| {
+        r.state("svc") == Some(TaskState::Skipped)
+    })
+    .await;
+    assert!(gone(pid).await, "skipped service still running");
+    for name in ["once", "svc"] {
+        let msg = r.engine.status(r.id(name).unwrap()).message.unwrap();
+        assert!(msg.ends_with("missing does not exist"), "{name}: {msg}");
+    }
+    assert_eq!(r.engine.status(r.id("once").unwrap()).runs, 1);
+    assert_eq!(r.engine.status(r.id("svc").unwrap()).runs, 1);
+    r.until("finished", 10, |r| r.engine.run_status().finished.is_some())
+        .await;
+    assert_eq!(r.engine.run_status().finished, Some(true));
+    r.shutdown().await;
+}
+
+#[tokio::test]
+async fn reload_kills_removed_tasks_that_ignore_sigterm() {
+    let r = Run::new(
+        r#"
+tasks:
+  keep: { kind: service, cmd: sleep 60 }
+  stubborn:
+    kind: service
+    ready_on: ^up$
+    stop_timeout: 300ms
+    cmd: trap '' TERM; echo up; while true; do sleep 0.05; done
+targets:
+  default: [keep, stubborn]
+"#,
+    );
+    r.until("stubborn ready", 10, |r| {
+        r.state("stubborn") == Some(TaskState::Ready)
+    })
+    .await;
+    let pid = r.pid("stubborn").unwrap();
+    let s = r
+        .reload("tasks:\n  keep: { kind: service, cmd: sleep 60 }\ntargets:\n  default: [keep]\n")
+        .await;
+    assert_eq!(s.removed, ["stubborn"]);
+    assert!(gone(pid).await, "removed task survived its stop_timeout");
+    // Its exit was tracked, so shutdown has nothing left to wait for.
+    let started = Instant::now();
+    r.shutdown().await;
+    assert!(started.elapsed() < Duration::from_secs(2));
 }

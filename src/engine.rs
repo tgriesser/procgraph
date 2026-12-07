@@ -303,9 +303,6 @@ impl Engine {
     pub fn send(&self, cmd: Command) {
         let _ = self.cmd.send(cmd);
     }
-    pub fn is_stopped(&self) -> bool {
-        *self.stopped.borrow()
-    }
     /// Resolves once shutdown has completed and every process has exited.
     pub async fn wait_stopped(&self) {
         let mut rx = self.stopped.clone();
