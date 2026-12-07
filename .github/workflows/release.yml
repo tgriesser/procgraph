@@ -1,11 +1,17 @@
-# Pushing a `vX.Y.Z` tag builds every platform, creates the GitHub Release and
-# publishes to npm and crates.io. Running it by hand (workflow_dispatch) is a dry
-# run: same builds, but `--dry-run` publishes and no GitHub Release.
+# Releases Cargo.toml's version when it reaches main without a `v<version>` tag,
+# normally by merging a pull request from prepare-release.yml. It builds every
+# platform, publishes to npm and crates.io, then tags the commit and creates the
+# GitHub release. Re-running a failed release skips whatever already went out.
+# Pull requests that touch the release inputs, and manual runs, are dry runs: the
+# same builds and checks, with `--dry-run` publishes and no tag or release.
 name: Release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths: [Cargo.toml]
+  pull_request:
+    paths: [Cargo.toml, Cargo.lock, npm/**, .github/workflows/release.yml]
   workflow_dispatch:
 
 permissions:
@@ -21,19 +27,24 @@ env:
 jobs:
   version:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      release: ${{ steps.check.outputs.release }}
     steps:
       - uses: actions/checkout@v7
-      - name: Check the tag matches Cargo.toml
-        if: github.event_name == 'push'
+      - id: check
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
-            exit 1
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+            echo "v$version is already released"
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
           fi
 
   build:
     needs: version
+    if: github.event_name != 'push' || needs.version.outputs.release
     strategy:
       fail-fast: false
       matrix:
@@ -71,35 +82,10 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  github-release:
-    if: github.event_name == 'push'
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          path: dist
-          pattern: procgraph-*
-          merge-multiple: true
-      - name: Create or update the release
-        run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
-          else
-            prerelease=$([[ "$GITHUB_REF_NAME" == *-* ]] && echo 1 || true)
-            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes \
-              --title "$GITHUB_REF_NAME" ${prerelease:+--prerelease}
-          fi
-
   npm:
     needs: build
     runs-on: ubuntu-latest
-    environment: release
+    environment: ${{ github.event_name == 'push' && 'release' || '' }}
     permissions:
       contents: read
       id-token: write
@@ -127,7 +113,7 @@ jobs:
   crates:
     needs: build
     runs-on: ubuntu-latest
-    environment: release
+    environment: ${{ github.event_name == 'push' && 'release' || '' }}
     permissions:
       contents: read
       id-token: write
@@ -150,3 +136,25 @@ jobs:
         run: cargo publish --locked ${DRY_RUN:+--dry-run}
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  github-release:
+    needs: [version, npm, crates]
+    if: needs.version.outputs.release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: procgraph-*
+          merge-multiple: true
+      - name: Tag and create the release
+        run: |
+          prerelease=$([[ "$TAG" == *-* ]] && echo 1 || true)
+          gh release create "$TAG" dist/* --target "$GITHUB_SHA" --generate-notes \
+            --title "$TAG" ${prerelease:+--prerelease}
