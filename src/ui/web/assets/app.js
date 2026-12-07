@@ -1,4 +1,5 @@
 import { drawGraph } from '/graph.js';
+import { offlineOverlay, probe } from '/offline.js';
 import { formatDashboard, navigate, parseDashboard } from '/router.js';
 import { drawUsage, fmtBytes, fmtCpu } from '/usage.js';
 
@@ -204,7 +205,8 @@ function renderBanner() {
 function setConn(s) {
   const c = $('#conn');
   c.dataset.state = s;
-  c.textContent = { live: 'live', down: 'disconnected', connecting: 'connecting' }[s];
+  c.textContent = { live: 'live', down: 'disconnected', locked: 'open the new link', connecting: 'connecting' }[s];
+  c.title = s === 'locked' ? 'procgraph was restarted. Open the link it printed in the terminal; this tab reconnects by itself.' : '';
 }
 
 // ---------- rendering: sidebar ----------
@@ -789,21 +791,42 @@ function setTab(tab, nav = 'push') {
 // ---------- live events ----------
 
 let ws;
+let retryTimer;
 function connect() {
-  setConn('connecting');
+  clearTimeout(retryTimer);
   ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/events`);
-  ws.onopen = () => setConn('live');
-  ws.onclose = () => {
-    setConn('down');
-    if (!state.run.stopped) setTimeout(connect, 1500);
+  ws.onopen = () => {
+    setConn('live');
+    offline.set(null);
+  };
+  ws.onclose = async () => {
+    const locked = (await probe('/api/state')) === 'locked';
+    setConn(locked ? 'locked' : 'down');
+    const kind = locked ? 'locked' : state.run.stopped ? 'stopped' : 'lost';
+    offline.set(kind, { now: kind === 'stopped' });
+    // Keep trying after the run has stopped too, so a tab left open picks up the next run.
+    retryTimer = setTimeout(connect, state.run.stopped ? 5000 : 1500);
   };
   ws.onmessage = (m) => onEvent(JSON.parse(m.data));
 }
+
+const offline = offlineOverlay(
+  {
+    lost: ['Lost connection to procgraph', 'procgraph may have quit or crashed. Trying to reconnect…'],
+    stopped: ['procgraph has stopped', 'This run has ended. The page still shows its logs and history. Start procgraph again and this page switches to the new run.'],
+    locked: ['procgraph was restarted', 'A new run is using this port. Open the link it printed in the terminal (it ends in ?token=…) and this page switches to it.'],
+  },
+  () => {
+    if (ws.readyState === WebSocket.CLOSED) connect();
+  },
+);
 
 function onEvent(ev) {
   if (state.reloading && ev.type !== 'run') return;
   switch (ev.type) {
     case 'snapshot':
+      // A different run: its plan, logs and history aren't ours. The URL keeps the route.
+      if (ev.run.started_at !== state.run.started_at) return location.reload();
       state.statuses = ev.statuses;
       state.run = ev.run;
       for (let i = 0; i < state.statuses.length; i++) renderRow(i);
@@ -987,6 +1010,7 @@ function wire() {
     }
   });
   document.addEventListener('keydown', (e) => {
+    if (offline.open) return;
     if (e.target.matches('input') || e.metaKey || e.ctrlKey || e.altKey) {
       if (e.key === 'Escape') e.target.blur();
       return;

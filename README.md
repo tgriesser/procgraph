@@ -318,7 +318,12 @@ The web server only answers requests addressed to `127.0.0.1` or `localhost`, an
 coming from other sites. That keeps a web page you visit from stopping your tasks or saving a
 config that runs commands.
 
-**HTTP API**, used by the dashboard and usable from scripts:
+Every request also needs the run's access token, so other users and programs on the machine
+can't use the dashboard either. The link procgraph prints (and opens) ends in `?token=…`; opening
+it stores the token in a cookie for that port and drops it from the URL. Each run makes a new
+token. Scripts send it as `Authorization: Bearer <token>`.
+
+**HTTP API**, used by the dashboard and usable from scripts (with the token):
 
 ```
 GET  /api/state                    plan + statuses + run status

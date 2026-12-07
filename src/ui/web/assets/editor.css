@@ -1,8 +1,6 @@
 /* Config editor. Builds on app.css (tokens, buttons, rows, graph). */
 
 textarea, select { font: inherit; color: inherit; }
-.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-.btn.primary:hover { background: color-mix(in srgb, var(--accent) 85%, #000); }
 .btn.small { padding: 2px 8px; font-size: 12px; }
 .btn.danger-ghost { border-color: transparent; background: transparent; color: var(--fail); }
 .btn.danger-ghost:hover { background: color-mix(in srgb, var(--fail) 10%, transparent); }
@@ -152,16 +150,6 @@ textarea, select { font: inherit; color: inherit; }
 .preview-head select { max-width: 120px; padding: 2px 4px; border-radius: 5px; border: 1px solid var(--border); background: var(--bg); font-size: 12px; }
 .preview { flex: 1; overflow: auto; margin-top: 8px; }
 .preview .empty { padding: 8px 0; }
-
-dialog {
-  border: 1px solid var(--border); border-radius: 10px; background: var(--panel); color: var(--text);
-  padding: 18px 20px; max-width: 520px; width: calc(100% - 32px);
-  box-shadow: 0 16px 48px rgb(0 0 0 / 0.25);
-}
-dialog::backdrop { background: rgb(0 0 0 / 0.35); }
-dialog h2 { margin: 0 0 10px; font-size: 15px; }
-dialog ul { margin: 8px 0; padding-left: 18px; font-family: var(--mono); font-size: 12px; }
-dialog menu { display: flex; justify-content: flex-end; gap: 8px; padding: 0; margin: 16px 0 0; }
 
 @media (max-width: 1100px) {
   .ed-layout { grid-template-columns: 220px minmax(0, 1fr); }

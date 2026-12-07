@@ -102,6 +102,9 @@ pub struct TaskStatus {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
 pub struct RunStatus {
+    /// When this procgraph process started (epoch ms). A dashboard that reconnects and sees a
+    /// different value is talking to a new run.
+    pub started_at: u64,
     /// Every root task of the selection is satisfied.
     pub ready: bool,
     /// When `ready` last became true (epoch ms).
@@ -201,12 +204,16 @@ impl Engine {
         let rt: Vec<Rt> = plan.tasks.iter().map(Rt::new).collect();
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let statuses: Vec<TaskStatus> = rt.iter().map(|r| r.status.clone()).collect();
+        let run = RunStatus {
+            started_at: now_ms(),
+            ..RunStatus::default()
+        };
         let shared = Arc::new(Shared {
             logs: LogStore::new(n),
             view: RwLock::new(View {
                 plan: plan.clone(),
                 statuses: statuses.clone(),
-                run: RunStatus::default(),
+                run: run.clone(),
             }),
             events,
             metrics: Arc::default(),
@@ -227,7 +234,7 @@ impl Engine {
             tx: int_tx,
             pgids: pgids_tx,
             shutting_down: false,
-            run_status: RunStatus::default(),
+            run_status: run,
             shutdown_pgids: Vec::new(),
             next_token: 0,
             owners: HashMap::new(),

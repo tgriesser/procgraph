@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 pub const TEMPLATE: &str = include_str!("assets/template.yaml");
@@ -247,12 +248,24 @@ pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "procgraph.yaml".into());
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let original = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let result = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
+        // `create_new` won't follow a link planted at the temp path, and starting from the
+        // original's mode means a private config is never briefly readable by others.
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(original.as_ref().map_or(0o666, |p| p.mode()))
+            .open(&tmp)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
-        if let Ok(meta) = std::fs::metadata(&target) {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
+        // The umask may have narrowed the mode above.
+        if let Some(perms) = original {
+            std::fs::set_permissions(&tmp, perms)?;
         }
         std::fs::rename(&tmp, &target)
     })();
@@ -260,4 +273,31 @@ pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_atomic_ignores_a_planted_temp_link_and_keeps_the_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("procgraph.yaml");
+        let victim = dir.path().join("victim");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::write(&victim, "untouched").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let tmp = dir
+            .path()
+            .join(format!(".procgraph.yaml.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+
+        write_atomic(&path, "new").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(!tmp.exists() && std::fs::symlink_metadata(&tmp).is_err());
+    }
 }

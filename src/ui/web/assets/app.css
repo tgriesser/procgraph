@@ -104,6 +104,22 @@ button, input { font: inherit; color: inherit; }
 .conn::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--idle); }
 .conn[data-state="live"]::before { background: var(--ok); }
 .conn[data-state="down"]::before { background: var(--fail); }
+.conn[data-state="locked"]::before { background: var(--run); }
+
+dialog {
+  border: 1px solid var(--border); border-radius: 10px; background: var(--panel); color: var(--text);
+  padding: 18px 20px; max-width: 520px; width: calc(100% - 32px);
+  box-shadow: 0 16px 48px rgb(0 0 0 / 0.25);
+}
+dialog::backdrop { background: rgb(0 0 0 / 0.35); }
+dialog h2 { margin: 0 0 10px; font-size: 15px; }
+dialog ul { margin: 8px 0; padding-left: 18px; font-family: var(--mono); font-size: 12px; }
+dialog menu { display: flex; justify-content: flex-end; gap: 8px; padding: 0; margin: 16px 0 0; }
+#offline p { margin: 0; color: var(--muted); line-height: 1.5; }
+#offline h2 { display: flex; align-items: center; gap: 8px; }
+#offline h2::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: var(--fail); flex: none; }
+#offline[data-kind="locked"] h2::before { background: var(--run); }
+#offline[data-kind="stopped"] h2::before { background: var(--stop); }
 
 .btn {
   border: 1px solid var(--border);
@@ -116,6 +132,8 @@ button, input { font: inherit; color: inherit; }
 .btn:hover { background: var(--panel-2); }
 .btn:disabled { opacity: 0.45; cursor: default; }
 .btn.danger { color: var(--fail); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.primary:hover { background: color-mix(in srgb, var(--accent) 85%, #000); }
 a.btn { text-decoration: none; color: inherit; }
 .toast {
   position: fixed; right: 16px; bottom: 16px; z-index: 20;

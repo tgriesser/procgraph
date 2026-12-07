@@ -248,7 +248,6 @@ async fn edit(cli: &Cli, port: Option<u16>, launch: bool) -> Result<i32> {
             Err(_) => ui::web::serve(state, 0).await?,
         },
     };
-    let url = format!("{url}/edit");
     let note = if path.exists() { "" } else { " (new file)" };
     println!(
         "procgraph editor for {}{note}
