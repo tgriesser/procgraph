@@ -13,6 +13,8 @@ const SIDE_DEFAULT = 280;
 const SIDE_MIN = 180;
 const SIDE_KEY = 'procgraph.sidebar-width';
 const HIDDEN_KEY = 'procgraph.hidden-tasks';
+const IO_KEY = 'procgraph.log-stream';
+const IO_MODES = ['both', 'stdout', 'stderr'];
 
 const state = {
   plan: null,
@@ -23,6 +25,8 @@ const state = {
   lines: [],
   pending: null,
   search: '',
+  /** 'both', 'stdout' or 'stderr'; procgraph's own lines show only in 'both'. */
+  io: 'both',
   follow: true,
   filter: '',
   /** Names of tasks left out of All output; by name so the choice survives config reloads. */
@@ -359,8 +363,9 @@ let flushQueued = false;
 let appendQueue = [];
 
 function lineNode(line, showTask) {
-  const node = el('div', { class: `ln ${line.stream}` });
-  node.append(el('span', { class: 'ts' }, fmtTime(line.ts)));
+  const node = el('div', { class: `ln ${line.stream}`, 'data-seq': line.seq });
+  const jump = state.io !== 'both';
+  node.append(el('span', jump ? { class: 'ts jump', title: 'Show in Both', onclick: () => showInBoth(line.seq) } : { class: 'ts' }, fmtTime(line.ts)));
   if (showTask) {
     const name = state.plan.tasks[line.task].name;
     const tk = el('span', { class: 'tk', style: `--c:${TASK_COLORS[line.task % TASK_COLORS.length]}`, onclick: () => select(line.task) }, name);
@@ -373,6 +378,7 @@ function lineNode(line, showTask) {
 }
 
 function matches(line) {
+  if (state.io !== 'both' && line.stream !== state.io) return false;
   return !state.search || stripAnsi(line.text).toLowerCase().includes(state.search);
 }
 
@@ -400,6 +406,7 @@ function renderEmpty(empty) {
   const st = sel === 'all' ? null : state.statuses[sel];
   e.textContent = state.search
     ? 'No matching lines.'
+    : state.io !== 'both' ? `No ${state.io} output yet.`
     : !st && hiddenIds().length === state.plan.tasks.length ? 'Every task is hidden from All output.'
     : st && st.state === 'waiting' ? 'Waiting for dependencies…'
     : st && st.state === 'skipped' ? `Skipped: ${st.message || ''}`
@@ -440,12 +447,15 @@ function scrollToBottom() {
 
 let logsGen = 0;
 
-async function loadLogs() {
+/** `reach`: a seq the fetched tail must reach back to, so that line can be scrolled to. */
+async function loadLogs(reach) {
   const sel = state.selected;
   const gen = ++logsGen;
   state.pending = [];
   let url = sel === 'all' ? `/api/logs?tail=${TAIL}` : `/api/tasks/${sel}/logs?tail=${TAIL}`;
   if (sel === 'all' && state.hidden.size) url += `&exclude=${hiddenIds().join(',')}`;
+  if (state.io !== 'both') url += `&stream=${state.io}`;
+  if (reach) url += `&reach=${reach}`;
   let lines;
   try {
     lines = await api(url);
@@ -459,6 +469,7 @@ async function loadLogs() {
   const last = lines.length ? lines[lines.length - 1].seq : 0;
   state.lines = lines.concat(queued.filter((l) => l.seq > last));
   renderLogs();
+  return true;
 }
 
 function onLog(line) {
@@ -468,6 +479,42 @@ function onLog(line) {
   if (state.lines.length > MAX_LINES * 2) state.lines.splice(0, state.lines.length - MAX_LINES);
   appendQueue.push(line);
   scheduleFlush();
+}
+
+// ---------- stdout / stderr filter ----------
+
+function loadIo() {
+  try {
+    const io = localStorage.getItem(IO_KEY);
+    if (IO_MODES.includes(io)) state.io = io;
+  } catch {}
+}
+
+/** Resolves true once the logs are shown in the new mode; `reach` as for loadLogs. */
+function setIo(io, reach) {
+  if (state.io === io) return Promise.resolve(false);
+  state.io = io;
+  try { localStorage.setItem(IO_KEY, io); } catch {}
+  renderIo();
+  return loadLogs(reach);
+}
+
+/** From a filtered view, switch to Both and scroll to the line the user clicked. */
+async function showInBoth(seq) {
+  state.follow = false;
+  $('#follow').checked = false;
+  if (!(await setIo('both', seq))) return;
+  const node = $(`#log .ln[data-seq="${seq}"]`);
+  if (!node) {
+    toast('That line is too far back to show with both streams.');
+    return;
+  }
+  node.scrollIntoView({ block: 'center' });
+  node.classList.add('flash');
+}
+
+function renderIo() {
+  for (const b of $('#io').querySelectorAll('button')) b.setAttribute('aria-pressed', String(b.dataset.io === state.io));
 }
 
 // ---------- All output task filter ----------
@@ -982,6 +1029,10 @@ function wire() {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => { state.search = e.target.value.trim().toLowerCase(); renderLogs(); }, 120);
   });
+  $('#io').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-io]');
+    if (b) setIo(b.dataset.io);
+  });
   $('#streams-btn').addEventListener('click', () => {
     if ($('#streams-pop').hidden) openStreams();
     else closeStreams();
@@ -1035,6 +1086,8 @@ function wire() {
 async function init() {
   wire();
   loadHidden();
+  loadIo();
+  renderIo();
   const data = await api('/api/state');
   state.plan = data.plan;
   state.statuses = data.statuses;

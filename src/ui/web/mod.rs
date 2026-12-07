@@ -4,7 +4,7 @@
 mod config_api;
 
 use crate::engine::{Command, Engine, Event, RunStatus, TaskStatus};
-use crate::logs::LogLine;
+use crate::logs::{LogLine, Stream};
 use crate::metrics::{History, Sample};
 use crate::plan::Plan;
 use crate::ports::{self, DevTools};
@@ -366,49 +366,56 @@ async fn metrics(State(state): State<AppState>) -> Result<Json<History>, StatusC
 }
 
 #[derive(Deserialize)]
-struct Tail {
+struct LogQuery {
     tail: Option<usize>,
-}
-
-#[derive(Deserialize)]
-struct AllTail {
-    tail: Option<usize>,
-    /// Comma-separated task ids whose lines are left out, so the tail is filled with the rest.
+    /// Only this stream's lines, so the tail is filled with them.
+    stream: Option<Stream>,
+    /// All output only: comma-separated task ids whose lines are left out.
     exclude: Option<String>,
+    /// Reach back past `tail` to include the line with this seq (and some context before it).
+    reach: Option<u64>,
 }
 
-async fn all_logs(
-    State(state): State<AppState>,
-    Query(q): Query<AllTail>,
-) -> Result<Json<Vec<LogLine>>, StatusCode> {
-    let engine = state.engine()?;
-    let n = q.tail.unwrap_or(DEFAULT_TAIL);
+/// Lines kept before a `reach` target so it isn't the first line shown.
+const REACH_CONTEXT: usize = 100;
+/// How far `reach` may extend the tail; matches the dashboard's MAX_LINES.
+const REACH_MAX: usize = 5000;
+
+fn query_logs(engine: &Engine, task: Option<usize>, q: &LogQuery) -> Vec<LogLine> {
     let exclude: Vec<usize> = q
         .exclude
         .as_deref()
+        .filter(|_| task.is_none())
         .unwrap_or_default()
         .split(',')
         .filter_map(|s| s.trim().parse().ok())
         .collect();
-    if exclude.is_empty() {
-        return Ok(Json(engine.logs().tail(None, n)));
+    let keep = |l: &LogLine| !exclude.contains(&l.task) && q.stream.is_none_or(|s| l.stream == s);
+    let mut n = q.tail.unwrap_or(DEFAULT_TAIL);
+    if let Some(seq) = q.reach {
+        let since = engine.logs().count_since(task, seq, &keep);
+        n = n.max((since + REACH_CONTEXT).min(REACH_MAX));
     }
-    let keep = |l: &LogLine| !exclude.contains(&l.task);
-    Ok(Json(engine.logs().window(None, n, 0, &keep).0))
+    engine.logs().window(task, n, 0, &keep).0
+}
+
+async fn all_logs(
+    State(state): State<AppState>,
+    Query(q): Query<LogQuery>,
+) -> Result<Json<Vec<LogLine>>, StatusCode> {
+    Ok(Json(query_logs(state.engine()?, None, &q)))
 }
 
 async fn task_logs(
     State(state): State<AppState>,
     Path(id): Path<usize>,
-    Query(q): Query<Tail>,
+    Query(q): Query<LogQuery>,
 ) -> Result<Json<Vec<LogLine>>, StatusCode> {
     let engine = state.engine()?;
     if id >= engine.plan().tasks.len() {
         return Err(StatusCode::NOT_FOUND);
     }
-    Ok(Json(
-        engine.logs().tail(Some(id), q.tail.unwrap_or(DEFAULT_TAIL)),
-    ))
+    Ok(Json(query_logs(engine, Some(id), &q)))
 }
 
 /// DevTools links for one of a task's debugger ports.

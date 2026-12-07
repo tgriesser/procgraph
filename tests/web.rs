@@ -11,7 +11,7 @@ tasks:
   api:
     kind: service
     ready_on: listening
-    cmd: echo "listening on :3000"; sleep 60
+    cmd: echo "warming up" >&2; echo "listening on :3000"; sleep 60
   seed: { cmd: echo seeded }
 targets:
   default: [api, seed]
@@ -232,6 +232,41 @@ async fn rest_and_websocket() {
     assert_eq!(code, 200);
     assert!(body.contains("listening on :3000"), "{body}");
     assert_eq!(http(&srv, "GET", "/api/tasks/99/logs").await.0, 404);
+
+    // ?stream= keeps only that stream's lines.
+    let stream_lines = async |path: String| -> Vec<Value> {
+        let (code, body) = http(&srv, "GET", &path).await;
+        assert_eq!(code, 200, "{path}: {body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let has = |lines: &[Value], text: &str| lines.iter().any(|l| l["text"] == text);
+    let lines = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let lines = stream_lines(format!("/api/tasks/{api}/logs?stream=stderr")).await;
+            if has(&lines, "warming up") {
+                break lines;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("stderr line never arrived");
+    assert!(lines.iter().all(|l| l["stream"] == "stderr"), "{lines:?}");
+    // ?reach= extends a short tail back to that line, with context before it.
+    let warming = lines.iter().find(|l| l["text"] == "warming up").unwrap()["seq"].clone();
+    let lines = stream_lines(format!("/api/tasks/{api}/logs?tail=1")).await;
+    assert!(!has(&lines, "warming up"));
+    let lines = stream_lines(format!("/api/tasks/{api}/logs?tail=1&reach={warming}")).await;
+    assert!(has(&lines, "warming up") && has(&lines, "listening on :3000"));
+    assert_eq!(
+        lines[0]["stream"], "system",
+        "context before the line: {lines:?}"
+    );
+    let lines = stream_lines(format!("/api/tasks/{api}/logs?stream=stdout")).await;
+    assert!(has(&lines, "listening on :3000") && !has(&lines, "warming up"));
+    let lines = stream_lines("/api/logs?stream=stderr".into()).await;
+    assert!(has(&lines, "warming up") && !has(&lines, "seeded"));
+    assert_eq!(http(&srv, "GET", "/api/logs?stream=bogus").await.0, 400);
 
     let (_, body) = http(&srv, "GET", "/api/logs?tail=50").await;
     assert!(body.contains("listening on :3000"), "{body}");

@@ -282,6 +282,8 @@ body.resizing { cursor: col-resize; user-select: none; }
 .menu-pop input { margin: 0; accent-color: var(--accent); }
 .menu-foot { display: flex; gap: 4px; border-top: 1px solid var(--border); margin-top: 4px; padding-top: 4px; }
 .menu-foot .btn { flex: 1; padding: 3px 8px; font-size: 12px; }
+.log-tools .seg { margin: 0; flex: none; }
+.log-tools .seg button { padding: 3px 9px; }
 .toggle { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); cursor: pointer; white-space: nowrap; }
 
 .pane { flex: 1; min-height: 0; overflow: auto; position: relative; }
@@ -298,6 +300,10 @@ body.resizing { cursor: col-resize; user-select: none; }
 .ln .tk { flex: none; color: var(--c); min-width: var(--tkw, 8ch); text-align: right; user-select: none; cursor: pointer; }
 .ln .tx { flex: 1; min-width: 0; }
 .ln.stderr { border-left-color: color-mix(in srgb, var(--fail) 55%, transparent); }
+.ln .ts.jump { cursor: pointer; }
+.ln .ts.jump:hover { color: var(--accent); text-decoration: underline; }
+.ln.flash { animation: flash 2.4s ease-out; }
+@keyframes flash { from { background: color-mix(in srgb, var(--accent) 28%, transparent); } }
 .ln.system .tx { color: var(--muted); font-style: italic; }
 .empty { color: var(--muted); padding: 24px 16px; }
 
