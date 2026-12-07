@@ -298,3 +298,261 @@ targets:
         ]
     );
 }
+
+#[test]
+fn rejects_ambiguous_names_and_bad_references() {
+    let cases: &[(&str, &[&str], &str)] = &[
+        (
+            "tasks:\n  a: { cmd: x, matrix: { p: [x] } }\n  'a:x': { cmd: x }\n",
+            &["a"],
+            "duplicate task name `a:x`",
+        ),
+        (
+            "tasks:\n  a: { cmd: x }\ntargets:\n  a: [a]\n",
+            &["a"],
+            "target `a` has the same name as a task",
+        ),
+        (
+            "tasks:\n  a: { cmd: x, name: '${p}', matrix: { p: [b] } }\n  b: { cmd: x, matrix: { p: [y] } }\n",
+            &["b"],
+            "task group `b` has the same name as a task",
+        ),
+        (
+            "tasks:\n  a: { cmd: x, depends_on: a }\n",
+            &["a"],
+            "task `a` depends on itself",
+        ),
+        (
+            "tasks:\n  a: { cmd: x, retry: { before: g } }\n  g: { cmd: x, matrix: { p: [x, y] } }\n",
+            &["a"],
+            "`a`.retry.before must name a single task, not group `g`",
+        ),
+        (
+            "profiles: { p1: {}, p2: {} }\ntasks:\n  a: { cmd: x }\ntargets:\n  t1: { profile: p1, tasks: [a] }\n  t2: { profile: p2, tasks: [a] }\n",
+            &["t1", "t2"],
+            "selected targets use different profiles (`p1` and `p2`); pass --profile",
+        ),
+        (
+            "profiles: { p1: {} }\ntasks:\n  a: { cmd: x }\ntargets:\n  t: { profile: nope, tasks: [a] }\n",
+            &["t"],
+            "unknown profile `nope` (profiles: p1)",
+        ),
+        (
+            "tasks:\n  a: { cmd: x }\ntargets:\n  t: [a, u]\n  u: [t]\n",
+            &["t"],
+            "in target `t`: in target `u`: target `t` includes itself",
+        ),
+        (
+            "tasks:\n  a: { cmd: x, name: b }\n",
+            &["a"],
+            "task `a`: `name` is only allowed together with `matrix`",
+        ),
+        (
+            "tasks:\n  a: { cmd: x, matrix: { p: [] } }\n",
+            &["a"],
+            "task `a`: matrix `p` has no values",
+        ),
+    ];
+    for (yaml, sel, want) in cases {
+        let (_d, c) = cfg(yaml);
+        let got = format!("{:#}", resolve(&c, sel).unwrap_err());
+        assert!(got.contains(want), "{yaml}\nwant: {want}\n got: {got}");
+    }
+}
+
+#[test]
+fn when_reports_why_a_task_is_skipped() {
+    let (dir, c) = cfg(r#"
+env: { MODE: dev }
+tasks:
+  home_unset: { cmd: x, when: { env_unset: HOME } }
+  mode_prod: { cmd: x, when: { env: { MODE: prod } } }
+  missing_var: { cmd: x, when: { env: { NOPE: y } } }
+  mode_dev: { cmd: x, when: { env: { MODE: dev }, env_unset: NOPE } }
+  no_file: { cmd: x, when: { file_exists: "${MODE}.txt" } }
+  has_file: { cmd: x, cwd: sub, when: { file_exists: here.txt } }
+"#);
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("sub/here.txt"), "").unwrap();
+    let p = plan::resolve_with_env(
+        &c,
+        &Selection {
+            all: true,
+            ..Default::default()
+        },
+        &HashMap::from([("HOME".to_string(), "/home/me".to_string())]),
+    )
+    .unwrap();
+    let skip = |name: &str| p.task_by_name(name).unwrap().skip.clone();
+    assert_eq!(skip("home_unset").as_deref(), Some("HOME is set"));
+    assert_eq!(
+        skip("mode_prod").as_deref(),
+        Some(r#"MODE is "dev", not "prod""#)
+    );
+    assert_eq!(
+        skip("missing_var").as_deref(),
+        Some(r#"NOPE is "", not "y""#)
+    );
+    assert_eq!(skip("mode_dev"), None);
+    assert_eq!(
+        skip("no_file"),
+        Some(format!(
+            "{} does not exist",
+            c.base_dir.join("dev.txt").display()
+        ))
+    );
+    assert_eq!(skip("has_file"), None);
+}
+
+#[test]
+fn normalize_resolves_dot_components_lexically() {
+    assert_eq!(
+        plan::normalize(std::path::Path::new("/a/./b/../c/./d/..")),
+        PathBuf::from("/a/c")
+    );
+    let (_d, c) = cfg("tasks:\n  a: { cmd: x, cwd: ./sub/../other/. }\n");
+    let p = resolve(&c, &["a"]).unwrap();
+    assert_eq!(p.tasks[0].cwd, c.base_dir.join("other"));
+}
+
+fn parse_err(yaml: &str) -> String {
+    let err = Config::from_str(yaml, "procgraph.yaml".into(), ".".into()).unwrap_err();
+    format!("{err:#}")
+}
+
+#[test]
+fn config_parsing_edge_cases() {
+    assert!(
+        parse_err("version: 2\ntasks: {}\n").contains("unsupported config version 2 (expected 1)")
+    );
+
+    let (_d, c) = cfg(r#"
+version: 1
+settings: { stop_timeout: 2h }
+env: { EMPTY: ~ }
+tasks:
+  a:
+    cmd: x
+    ready_timeout: 1500
+    retry: { delay: 0.5m }
+  b: { cmd: x, ready_when: { tcp: ~, cmd: "true" } }
+"#);
+    assert_eq!(c.raw.env["EMPTY"], "");
+    assert!(c.raw.tasks["b"].ready_when.as_ref().unwrap().tcp.is_none());
+    let p = resolve(&c, &["a", "b"]).unwrap();
+    let a = p.task_by_name("a").unwrap();
+    assert_eq!(a.stop_timeout, std::time::Duration::from_secs(7200));
+    assert_eq!(
+        a.ready_timeout,
+        Some(std::time::Duration::from_millis(1500))
+    );
+    assert_eq!(
+        a.retry.as_ref().unwrap().delay,
+        std::time::Duration::from_secs(30)
+    );
+
+    assert!(
+        parse_err("tasks:\n  a: { cmd: x, ready_timeout: 5 days }\n")
+            .contains(r#"invalid duration unit "days" in "5 days""#)
+    );
+    assert!(
+        parse_err("tasks:\n  a: { cmd: x, ready_timeout: soon }\n")
+            .contains(r#"invalid duration "soon""#)
+    );
+    assert!(
+        parse_err("env: { LIST: [1, 2] }\ntasks: {}\n")
+            .contains("env var LIST must be a string, number or boolean")
+    );
+    assert!(
+        parse_err("tasks:\n  a: { ready_when: { tcp: [3306] } }\n")
+            .contains("ready_when.tcp must be a port or host:port")
+    );
+}
+
+#[test]
+fn discover_searches_parent_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let nested = base.join("a/b");
+    std::fs::create_dir_all(&nested).unwrap();
+
+    let err = format!("{:#}", Config::discover(&nested).unwrap_err());
+    assert!(
+        err.contains(&format!(
+            "no procgraph.yaml found in {} or any parent directory",
+            nested.display()
+        )),
+        "{err}"
+    );
+
+    std::fs::write(base.join("procgraph.yaml"), "tasks: {}\n").unwrap();
+    assert_eq!(
+        Config::discover(&nested).unwrap(),
+        base.join("procgraph.yaml")
+    );
+    std::fs::write(base.join("a/procgraph.yml"), "tasks: {}\n").unwrap();
+    assert_eq!(
+        Config::discover(&nested).unwrap(),
+        base.join("a/procgraph.yml"),
+        "the nearest ancestor wins"
+    );
+}
+
+#[test]
+fn validate_checks_each_profile_and_target() {
+    let (_d, c) = cfg(r#"
+profiles:
+  ci: { env_file: ci.env }
+tasks:
+  a: { cmd: x }
+targets:
+  dev: [a]
+  ci: { profile: ci, tasks: [a] }
+"#);
+    let (all, problems) = procgraph::validate::validate_config(&c);
+    assert!(all.is_some(), "the default profile resolves");
+    let missing = c.base_dir.join("ci.env");
+    assert_eq!(
+        problems,
+        [procgraph::validate::Problem {
+            message: format!("env file {} not found", missing.display()),
+            scope: Some("profile `ci`".into()),
+            task: None,
+            line: None,
+            column: None,
+        }],
+        "target `ci` hits the same error, so it is reported once"
+    );
+    assert_eq!(
+        problems[0].to_string(),
+        format!("profile `ci`: env file {} not found", missing.display())
+    );
+    let unscoped = procgraph::validate::Problem {
+        scope: None,
+        ..problems[0].clone()
+    };
+    assert_eq!(unscoped.to_string(), problems[0].message);
+}
+
+#[test]
+fn duplicate_keys_are_rejected() {
+    let text = "tasks:\n  b: { cmd: one }\n  c: { cmd: two }\n  b: { cmd: three }\n";
+    let (_dir, ok) = cfg("tasks:\n  b: { cmd: one }\n");
+    let err = Config::from_str(text, ok.path.clone(), ok.base_dir.clone()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("tasks: duplicate entry with key \"b\""),
+        "{err:#}"
+    );
+
+    let env = "tasks:\n  a:\n    cmd: x\n    env: { X: 1, X: 2 }\n";
+    let err = Config::from_str(env, ok.path.clone(), ok.base_dir.clone()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("duplicate entry with key \"X\""),
+        "{err:#}"
+    );
+
+    let v = procgraph::validate::validate_text(text, &ok.path);
+    let p = &v.problems[0];
+    assert!(p.message.contains("duplicate entry"), "{p:?}");
+    assert_eq!(p.line, Some(2));
+}

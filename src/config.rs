@@ -25,8 +25,10 @@ impl Config {
     }
 
     pub fn from_str(text: &str, path: PathBuf, base_dir: PathBuf) -> Result<Config> {
-        let raw: RawConfig =
-            yaml_serde::from_str(text).with_context(|| format!("parsing {}", path.display()))?;
+        let parsing = || format!("parsing {}", path.display());
+        // Deserializing into maps keeps the last of duplicate keys; `Value` rejects them.
+        yaml_serde::from_str::<yaml_serde::Value>(text).with_context(parsing)?;
+        let raw: RawConfig = yaml_serde::from_str(text).with_context(parsing)?;
         if let Some(v) = raw.version
             && v != 1
         {

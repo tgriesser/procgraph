@@ -118,11 +118,6 @@ impl LogStore {
         }
     }
 
-    pub fn len(&self, task: Option<usize>) -> usize {
-        let inner = self.inner.lock().unwrap();
-        inner.queue(task).map_or(0, VecDeque::len)
-    }
-
     /// Re-keys logs after a reload: `map[old]` is the task's new id, or `None` if it was
     /// removed (its lines are dropped).
     pub fn remap(&self, map: &[Option<usize>], tasks: usize) {
@@ -142,10 +137,6 @@ impl LogStore {
             }
             _ => false,
         });
-    }
-
-    pub fn is_empty(&self, task: Option<usize>) -> bool {
-        self.len(task) == 0
     }
 }
 

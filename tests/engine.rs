@@ -375,3 +375,156 @@ tasks:
         .unwrap_or_else(|e| panic!("{e}\napi:\n{}\ndb:\n{}", r.logs("api"), r.logs("db")));
     assert_eq!(order.lines().collect::<Vec<_>>(), ["api-stop", "db-stop"]);
 }
+
+#[tokio::test]
+async fn stop_escalates_to_sigkill_after_stop_timeout() {
+    let r = Run::new(
+        r#"
+tasks:
+  stubborn:
+    kind: service
+    stop_timeout: 300ms
+    ready_on: ^up$
+    cmd: "trap '' TERM; echo up; while :; do sleep 0.05; done"
+"#,
+        &["stubborn"],
+    );
+    r.until("trap installed", 10, |r| {
+        r.state("stubborn") == TaskState::Ready
+    })
+    .await;
+    let pid = r.engine.status(r.id("stubborn")).pid.unwrap() as i32;
+    r.engine.send(Command::Stop(r.id("stubborn")));
+    r.until("stopped", 10, |r| r.state("stubborn") == TaskState::Stopped)
+        .await;
+    let logs = r.logs("stubborn");
+    assert!(logs.contains("did not stop within 300ms; killed"), "{logs}");
+    assert!(logs.contains("stopped (killed by SIGKILL)"), "{logs}");
+    assert!(gone(pid).await);
+    r.shutdown().await;
+}
+
+#[tokio::test]
+async fn oneshot_retries_after_a_delay() {
+    let r = Run::new(
+        r#"
+tasks:
+  flaky:
+    cmd: "echo x >> count; test $(wc -l < count) -ge 3"
+    retry: { attempts: 3, delay: 200ms }
+  broken:
+    cmd: exit 3
+    retry: { attempts: 2, delay: 100ms }
+"#,
+        &["flaky", "broken"],
+    );
+    r.until("flaky waiting to retry", 10, |r| {
+        r.state("flaky") == TaskState::Restarting
+    })
+    .await;
+    r.until("finished", 10, |r| r.engine.run_status().finished.is_some())
+        .await;
+    assert_eq!(r.engine.run_status().finished, Some(false));
+
+    let flaky = r.engine.status(r.id("flaky"));
+    assert_eq!(flaky.state, TaskState::Succeeded);
+    assert_eq!(flaky.runs, 3);
+    let logs = r.logs("flaky");
+    assert_eq!(
+        logs.matches("exited with code 1; retrying in 200ms")
+            .count(),
+        2,
+        "{logs}"
+    );
+
+    let broken = r.engine.status(r.id("broken"));
+    assert_eq!(broken.state, TaskState::Failed);
+    assert_eq!(broken.runs, 3);
+    assert_eq!(broken.message.as_deref(), Some("exited with code 3"));
+    assert!(r.logs("broken").contains("retrying in 100ms"));
+    r.shutdown().await;
+}
+
+#[tokio::test]
+async fn retry_fails_when_the_before_task_fails() {
+    let r = Run::new(
+        r#"
+tasks:
+  reset-db: { cmd: "exit 1" }
+  migrate:
+    cmd: "exit 1"
+    retry: { before: reset-db }
+"#,
+        &["migrate"],
+    );
+    r.until("finished", 10, |r| r.engine.run_status().finished.is_some())
+        .await;
+    assert_eq!(r.engine.run_status().finished, Some(false));
+    assert_eq!(r.state("reset-db"), TaskState::Failed);
+    let migrate = r.engine.status(r.id("migrate"));
+    assert_eq!(migrate.state, TaskState::Failed);
+    assert_eq!(migrate.runs, 1, "retried despite `reset-db` failing");
+    assert_eq!(migrate.message.as_deref(), Some("`reset-db` failed"));
+    assert!(r.logs("migrate").contains("✗ `reset-db` failed"));
+    r.shutdown().await;
+}
+
+#[tokio::test]
+async fn service_restart_policies() {
+    let r = Run::new(
+        r#"
+tasks:
+  always: { kind: service, restart: always, cmd: "echo up; exit 0" }
+  never: { kind: service, cmd: "echo up; sleep 0.1; exit 0" }
+  clean: { kind: service, restart: on-failure, cmd: "echo up; sleep 0.1; exit 0" }
+  early: { kind: service, restart: on-failure, ready_on: never-printed, cmd: "exit 0" }
+  quitter: { kind: service, ready_on: never-printed, cmd: "exit 0" }
+"#,
+        &["always", "never", "clean", "early", "quitter"],
+    );
+    r.until("settled", 10, |r| {
+        r.engine.status(r.id("always")).restarts >= 1
+            && r.engine.status(r.id("early")).restarts >= 1
+            && r.state("never") == TaskState::Succeeded
+            && r.state("clean") == TaskState::Succeeded
+            && r.state("quitter") == TaskState::Failed
+    })
+    .await;
+    let logs = r.logs("always");
+    assert!(
+        logs.contains("exited with code 0; restarting in 500ms"),
+        "{logs}"
+    );
+    assert_eq!(r.engine.status(r.id("never")).restarts, 0);
+    assert_eq!(r.engine.status(r.id("clean")).restarts, 0);
+    // A clean exit before becoming ready counts as a failure.
+    assert!(
+        r.logs("early")
+            .contains("exited with code 0; restarting in 500ms")
+    );
+    assert_eq!(
+        r.engine.status(r.id("quitter")).message.as_deref(),
+        Some("exited with code 0 before becoming ready")
+    );
+    r.shutdown().await;
+}
+
+#[tokio::test]
+async fn spawn_failure_fails_the_task() {
+    let r = Run::new(
+        r#"
+tasks:
+  lost: { cmd: echo hi, cwd: does-not-exist }
+"#,
+        &["lost"],
+    );
+    r.until("failed", 10, |r| r.state("lost") == TaskState::Failed)
+        .await;
+    let status = r.engine.status(r.id("lost"));
+    let msg = status.message.unwrap();
+    assert!(msg.starts_with("failed to start:"), "{msg}");
+    assert!(msg.ends_with("does-not-exist)"), "{msg}");
+    assert_eq!(status.runs, 0);
+    assert_eq!(r.engine.run_status().finished, Some(false));
+    r.shutdown().await;
+}

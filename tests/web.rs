@@ -1,5 +1,5 @@
 use futures::{SinkExt, StreamExt};
-use procgraph::{Command, Config, Engine, Selection, plan};
+use procgraph::{Command, Config, Engine, Selection, TaskState, TaskStatus, plan};
 use serde_json::Value;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -25,10 +25,8 @@ struct Server {
 
 impl Server {
     fn new(url: &str) -> Server {
-        let (addr, token) = url
-            .trim_start_matches("http://")
-            .split_once("/?token=")
-            .unwrap();
+        let (addr, page) = url.trim_start_matches("http://").split_once('/').unwrap();
+        let token = page.split_once("?token=").unwrap().1;
         Server {
             addr: addr.into(),
             token: token.into(),
@@ -71,8 +69,12 @@ async fn next_json(
 }
 
 async fn start(dir: &tempfile::TempDir) -> (Engine, Server) {
+    start_with(dir, YAML).await
+}
+
+async fn start_with(dir: &tempfile::TempDir, yaml: &str) -> (Engine, Server) {
     let base = std::fs::canonicalize(dir.path()).unwrap();
-    let cfg = Config::from_str(YAML, base.join("procgraph.yaml"), base).unwrap();
+    let cfg = Config::from_str(yaml, base.join("procgraph.yaml"), base).unwrap();
     let engine = Engine::start(plan::resolve(&cfg, &Selection::default()).unwrap()).unwrap();
     let source = procgraph::reload::ConfigSource {
         path: cfg.path.clone(),
@@ -81,6 +83,18 @@ async fn start(dir: &tempfile::TempDir) -> (Engine, Server) {
     let state = procgraph::ui::web::AppState::run(engine.clone(), source);
     let url = procgraph::ui::web::serve(state, 0).await.unwrap();
     (engine, Server::new(&url))
+}
+
+/// Waits for the engine's statuses to satisfy `ok`, re-checking on every event.
+async fn until(engine: &Engine, what: &str, ok: impl Fn(&[TaskStatus]) -> bool) {
+    let mut rx = engine.subscribe();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !ok(&engine.statuses()) {
+            let _ = rx.recv().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}: {:#?}", engine.statuses()));
 }
 
 #[tokio::test]
@@ -293,4 +307,124 @@ async fn rest_and_websocket() {
     tokio::time::timeout(Duration::from_secs(10), engine.wait_stopped())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn task_actions_drive_the_engine() {
+    let yaml = r#"
+tasks:
+  api:
+    kind: service
+    ready_on: listening
+    cmd: echo "listening on :3000"; sleep 60
+  seed: { cmd: echo seeded, depends_on: api }
+targets:
+  default: [seed]
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, srv) = start_with(&dir, yaml).await;
+    let api = engine.plan().task_by_name("api").unwrap().id;
+    let seed = engine.plan().task_by_name("seed").unwrap().id;
+    let post = |id: usize, action: &str| {
+        let path = format!("/api/tasks/{id}/{action}");
+        let srv = &srv;
+        async move { http(srv, "POST", &path).await.0 }
+    };
+    let logs = |id: usize| {
+        let path = format!("/api/tasks/{id}/logs");
+        let srv = &srv;
+        async move { http(srv, "GET", &path).await.1 }
+    };
+    until(&engine, "seed never ran", |st| {
+        st[seed].state == TaskState::Succeeded
+    })
+    .await;
+
+    assert!(logs(seed).await.contains("seeded"));
+    assert_eq!(post(seed, "clear-logs").await, 202);
+    assert_eq!(logs(seed).await, "[]");
+    assert!(
+        logs(api).await.contains("listening on :3000"),
+        "only that task's logs are cleared"
+    );
+
+    assert_eq!(post(api, "restart-tree").await, 202);
+    until(&engine, "restart-tree didn't rerun the dependent", |st| {
+        st[seed].runs == 2 && st[seed].state == TaskState::Succeeded
+    })
+    .await;
+    assert_eq!(engine.status(api).runs, 2);
+
+    assert_eq!(post(seed, "restart").await, 202);
+    until(&engine, "restart didn't rerun seed", |st| {
+        st[seed].runs == 3 && st[seed].state == TaskState::Succeeded
+    })
+    .await;
+    assert_eq!(
+        engine.status(api).runs,
+        2,
+        "restart leaves dependencies alone"
+    );
+
+    assert_eq!(post(api, "stop").await, 202);
+    until(&engine, "api didn't stop", |st| {
+        st[api].state == TaskState::Stopped
+    })
+    .await;
+
+    assert_eq!(post(api, "start").await, 202);
+    until(&engine, "api didn't start again", |st| {
+        st[api].runs == 3 && st[api].state == TaskState::Ready
+    })
+    .await;
+
+    for action in [
+        "start",
+        "stop",
+        "restart",
+        "restart-tree",
+        "clear-logs",
+        "bogus",
+    ] {
+        assert_eq!(post(99, action).await, 404, "{action}");
+    }
+    assert_eq!(post(api, "bogus").await, 400);
+
+    // The task has no debugger ports, so DevTools links for any port are refused.
+    for path in [
+        format!("/api/tasks/{api}/debugger/9229"),
+        format!("/api/tasks/{api}/debugger/9229/open"),
+        "/api/tasks/99/debugger/9229".into(),
+    ] {
+        let (code, body) = http(&srv, "GET", &path).await;
+        assert_eq!(code, 404, "{path}");
+        assert_eq!(body, "no debugger on :9229", "{path}");
+    }
+    assert_eq!(
+        http(&srv, "GET", &format!("/api/tasks/{api}/debugger/99999"))
+            .await
+            .0,
+        400,
+        "not a port number"
+    );
+
+    engine.send(Command::Shutdown);
+    tokio::time::timeout(Duration::from_secs(10), engine.wait_stopped())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn task_endpoints_need_a_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = procgraph::reload::ConfigSource {
+        path: dir.path().join("procgraph.yaml"),
+        selection: Selection::default(),
+    };
+    let state = procgraph::ui::web::AppState::edit(source);
+    let srv = Server::new(&procgraph::ui::web::serve(state, 0).await.unwrap());
+    assert_eq!(http(&srv, "POST", "/api/tasks/0/stop").await.0, 404);
+    assert_eq!(http(&srv, "GET", "/api/tasks/0/debugger/9229").await.0, 404);
+    assert_eq!(http(&srv, "GET", "/api/tasks/0/logs").await.0, 404);
+    assert_eq!(http(&srv, "POST", "/api/shutdown").await.0, 404);
 }

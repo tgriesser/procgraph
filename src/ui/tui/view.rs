@@ -525,17 +525,21 @@ fn fmt_cpu(cpu: f32) -> String {
     format!("{cpu:.0}%")
 }
 
+/// Same rules as `fmtBytes` in the web UI's usage.js.
 fn fmt_bytes(b: u64) -> String {
-    const MB: u64 = 1 << 20;
-    const GB: u64 = 1 << 30;
-    if b >= 10 * GB {
-        format!("{}G", b / GB)
-    } else if b >= GB {
-        format!("{:.1}G", b as f64 / GB as f64)
-    } else if b >= MB {
-        format!("{}M", b / MB)
+    if b == 0 {
+        return "0".into();
+    }
+    let kb = b as f64 / 1024.0;
+    let (mb, gb) = (kb / 1024.0, kb / (1024.0 * 1024.0));
+    if gb >= 9.95 {
+        format!("{}G", gb.round())
+    } else if mb >= 999.5 {
+        format!("{:.1}G", (gb * 10.0).round() / 10.0)
+    } else if kb >= 999.5 {
+        format!("{}M", mb.round())
     } else {
-        format!("{}K", b >> 10)
+        format!("{}K", kb.round())
     }
 }
 
@@ -611,4 +615,23 @@ fn draw_graph(frame: &mut Frame, app: &App, snap: &Snapshot) {
         70,
     );
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fmt_bytes;
+
+    #[test]
+    fn fmt_bytes_picks_the_unit_after_rounding() {
+        const MB: u64 = 1 << 20;
+        const GB: u64 = 1 << 30;
+        assert_eq!(fmt_bytes(0), "0");
+        assert_eq!(fmt_bytes(999 * 1024), "999K");
+        assert_eq!(fmt_bytes(MB - 1024), "1M");
+        assert_eq!(fmt_bytes(999 * MB), "999M");
+        assert_eq!(fmt_bytes(GB - 1), "1.0G");
+        assert_eq!(fmt_bytes(GB + GB / 4), "1.3G");
+        assert_eq!(fmt_bytes(10 * GB - 1), "10G");
+        assert_eq!(fmt_bytes(1536 * GB), "1536G");
+    }
 }

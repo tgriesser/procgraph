@@ -24,13 +24,16 @@ export function fmtCpu(v) {
   return `${v < 10 && v > 0 ? v.toFixed(1) : Math.round(v)}%`;
 }
 
+/** Picks the unit by the rounded value, so 1023.9M reads `1.0G`, not `1024M`. */
 export function fmtBytes(b) {
-  const MB = 1 << 20;
-  const GB = 1 << 30;
-  if (b >= 10 * GB) return `${Math.round(b / GB)}G`;
-  if (b >= GB) return `${(b / GB).toFixed(1)}G`;
-  if (b >= MB) return `${Math.round(b / MB)}M`;
-  return `${Math.round(b / 1024)}K`;
+  if (b === 0) return '0';
+  const kb = b / 1024;
+  const mb = kb / 1024;
+  const gb = mb / 1024;
+  if (gb >= 9.95) return `${Math.round(gb)}G`;
+  if (mb >= 999.5) return `${gb.toFixed(1)}G`;
+  if (kb >= 999.5) return `${Math.round(mb)}M`;
+  return `${Math.round(kb)}K`;
 }
 
 function fmtAgo(ms) {
