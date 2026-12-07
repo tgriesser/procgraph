@@ -1,5 +1,10 @@
 # procgraph
 
+[![CI](https://github.com/tgriesser/procgraph/actions/workflows/ci.yml/badge.svg)](https://github.com/tgriesser/procgraph/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/tgriesser/procgraph/graph/badge.svg)](https://codecov.io/gh/tgriesser/procgraph)
+[![npm](https://img.shields.io/npm/v/procgraph)](https://www.npmjs.com/package/procgraph)
+[![crates.io](https://img.shields.io/crates/v/procgraph)](https://crates.io/crates/procgraph)
+
 Run a **dependency graph of processes** from one YAML file. procgraph handles three kinds of task:
 
 - **Long-lived services**: dev servers and watch-mode compilers.
@@ -29,9 +34,22 @@ helpers. You declare what each task needs, and procgraph works out the order.
  ↑↓ select  a all logs  / search  r restart  R restart +deps  s stop/start  i info  d graph  ? help  q quit
 ```
 
+## Installing
+
+procgraph runs on macOS and Linux (x64 and arm64).
+
+```sh
+npm install --save-dev procgraph    # or pnpm / yarn / bun; then `npx procgraph`
+cargo binstall procgraph            # prebuilt binary via cargo-binstall
+cargo install procgraph             # build from source
+```
+
+Prebuilt tarballs for every platform are attached to each
+[GitHub release](https://github.com/tgriesser/procgraph/releases).
+
 ## Building
 
-You need a Rust toolchain (1.88 or newer; edition 2024). If `cargo` isn't found after installing
+You need a Rust toolchain (1.95 or newer; edition 2024). If `cargo` isn't found after installing
 with rustup, add `~/.cargo/bin` to your `PATH`.
 
 ```sh
@@ -396,3 +414,24 @@ stream of `Event`s, and a shared snapshot. Any number of front ends can attach t
 
 Platform: macOS and Linux (it uses Unix process groups and signals). Showing listening ports
 needs `lsof`; without it, ports just aren't shown.
+
+### Releasing
+
+`Cargo.toml`'s `version` is the only version number. To release:
+
+1. Bump `version` in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and merge to `main`.
+2. Tag the merge commit and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
+
+The [Release workflow](.github/workflows/release.yml) builds a static binary for each platform,
+attaches them to a GitHub release, then publishes `procgraph` and its `@procgraph/<os>-<cpu>`
+binary packages to npm and the crate to crates.io. A tag with a `-` (`v0.2.0-rc.1`) becomes a
+GitHub prerelease and an npm `next` tag. Running the workflow by hand from the Actions tab does
+everything as a dry run.
+
+The npm side lives in `npm/`: `procgraph/` is the package users install (a small launcher that
+runs the binary from the matching platform package), `stage.mjs` builds all five packages from
+the release tarballs, and `publish.mjs` publishes them, skipping versions that already exist.
+
+## License
+
+Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

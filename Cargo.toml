@@ -2,8 +2,19 @@
 name = "procgraph"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 description = "Run a dependency graph of processes with a TUI and web dashboard"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tgriesser/procgraph"
+readme = "README.md"
+keywords = ["process", "task-runner", "dev-server", "tui", "supervisor"]
+categories = ["command-line-utilities", "development-tools"]
+include = ["/src", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/procgraph-{ target }.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
 
 [dependencies]
 ansi-to-tui = "9.0.0"
@@ -28,3 +39,10 @@ yaml_serde = "0.10.7"
 [dev-dependencies]
 tempfile = "3.27.0"
 tokio-tungstenite = "0.30.0"
+
+# Used by the release workflow; `--release` stays quick for local builds.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+strip = true
