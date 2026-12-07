@@ -419,14 +419,18 @@ needs `lsof`; without it, ports just aren't shown.
 
 `Cargo.toml`'s `version` is the only version number. To release:
 
-1. Bump `version` in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and merge to `main`.
-2. Tag the merge commit and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
+1. Run **Prepare release** from the Actions tab (or `gh workflow run prepare-release.yml -f
+   bump=minor`). It opens a `Release vX.Y.Z` pull request that bumps `Cargo.toml` and
+   `Cargo.lock`, and starts CI and a release dry run on it.
+2. Merge the pull request.
 
-The [Release workflow](.github/workflows/release.yml) builds a static binary for each platform,
-attaches them to a GitHub release, then publishes `procgraph` and its `@procgraph/<os>-<cpu>`
-binary packages to npm and the crate to crates.io. A tag with a `-` (`v0.2.0-rc.1`) becomes a
-GitHub prerelease and an npm `next` tag. Running the workflow by hand from the Actions tab does
-everything as a dry run.
+Merging runs the [Release workflow](.github/workflows/release.yml): it builds a static binary for
+each platform, publishes `procgraph` and its `@procgraph/<os>-<cpu>` binary packages to npm and
+the crate to crates.io, then tags the merge commit `vX.Y.Z` and creates a GitHub release with the
+binaries attached. If a step fails, re-run the workflow; whatever already went out is skipped. The
+`pre*` bumps make versions like `0.2.0-beta.0`, which become a GitHub prerelease and npm's `next`
+tag. Pull requests that change `Cargo.toml`, `Cargo.lock` or `npm/` get a dry run of the whole
+release, as does running the Release workflow by hand.
 
 The npm side lives in `npm/`: `procgraph/` is the package users install (a small launcher that
 runs the binary from the matching platform package), `stage.mjs` builds all five packages from

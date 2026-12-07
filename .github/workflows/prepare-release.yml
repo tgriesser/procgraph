@@ -1,0 +1,84 @@
+# Opens a pull request that bumps Cargo.toml's version; merging it releases through release.yml.
+# Needs Settings › Actions › General › "Allow GitHub Actions to create and approve pull requests".
+# Pull requests opened with GITHUB_TOKEN don't trigger workflows, so this starts CI and a release
+# dry run on the new branch itself (workflow_dispatch is the exception to that rule).
+name: Prepare release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump (pre* bumps add -beta.N and publish under npm's `next` tag)
+        type: choice
+        options: [patch, minor, major, prepatch, preminor, premajor, prerelease]
+        default: patch
+      version:
+        description: Exact version, used instead of the bump (e.g. 0.2.0)
+        required: false
+
+concurrency:
+  group: prepare-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  pull-request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Bump the version
+        id: bump
+        env:
+          BUMP: ${{ inputs.version || inputs.bump }}
+        run: |
+          current=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          # npm's semver rules; it also rejects an invalid or unchanged version.
+          echo "{\"version\":\"$current\"}" > "$RUNNER_TEMP/package.json"
+          version=$(cd "$RUNNER_TEMP" && npm version "$BUMP" --preid beta --no-git-tag-version --ignore-scripts)
+          version=${version#v}
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+            echo "::error::v$version is already released"
+            exit 1
+          fi
+          sed -i "1,/^version = /s/^version = \".*\"/version = \"$version\"/" Cargo.toml
+          cargo update --workspace
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Open the release pull request
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          branch="release/v$VERSION"
+          previous=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+          range=HEAD
+          if [ -n "$previous" ]; then
+            range="$previous..HEAD"
+          fi
+          {
+            echo "Merging this publishes \`$VERSION\` to npm and crates.io, then tags it \`v$VERSION\` and creates the GitHub release."
+            echo
+            echo "Changes since ${previous:-the start}:"
+            echo
+            git log --no-merges --format='- %s' "$range"
+          } > "$RUNNER_TEMP/body.md"
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$branch"
+          git commit -am "Release v$VERSION"
+          git push origin "$branch"
+          gh pr create --base main --head "$branch" --title "Release v$VERSION" --body-file "$RUNNER_TEMP/body.md"
+          gh workflow run ci.yml --ref "$branch"
+          gh workflow run release.yml --ref "$branch"
