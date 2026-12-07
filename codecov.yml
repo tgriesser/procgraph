@@ -1,0 +1,13 @@
+# Report-only until there's a baseline worth enforcing.
+coverage:
+  status:
+    project:
+      default:
+        informational: true
+    patch:
+      default:
+        informational: true
+
+ignore:
+  - tests
+  - src/ui/web/assets/vendor

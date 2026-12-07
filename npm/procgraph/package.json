@@ -1,0 +1,20 @@
+{
+  "name": "procgraph",
+  "version": "0.0.0",
+  "description": "Run a dependency graph of processes with a TUI and web dashboard",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tgriesser/procgraph.git"
+  },
+  "homepage": "https://github.com/tgriesser/procgraph#readme",
+  "bugs": "https://github.com/tgriesser/procgraph/issues",
+  "keywords": ["process", "task-runner", "dev-server", "tui", "supervisor", "gulp"],
+  "bin": {
+    "procgraph": "bin/procgraph.js"
+  },
+  "files": ["bin", "LICENSE-MIT", "LICENSE-APACHE"],
+  "engines": {
+    "node": ">=18"
+  }
+}
