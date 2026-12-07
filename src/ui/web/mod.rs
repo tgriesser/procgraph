@@ -18,6 +18,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::sync::Arc;
 use tokio::sync::{Mutex, broadcast};
 
@@ -36,6 +37,7 @@ const ASSETS: &[(&str, &str, &str)] = &[
     ("/schema.js", JS, include_str!("assets/schema.js")),
     ("/highlight.js", JS, include_str!("assets/highlight.js")),
     ("/router.js", JS, include_str!("assets/router.js")),
+    ("/offline.js", JS, include_str!("assets/offline.js")),
     (
         "/vendor/yaml.mjs",
         JS,
@@ -52,6 +54,8 @@ pub struct AppState {
     source: Arc<ConfigSource>,
     /// Serializes saves so the version check and the write can't interleave.
     save_lock: Arc<Mutex<()>>,
+    /// Required on every request (see [`require_token`]).
+    token: Arc<str>,
 }
 
 impl AppState {
@@ -60,6 +64,7 @@ impl AppState {
             engine: Some(engine),
             source: Arc::new(source),
             save_lock: Arc::default(),
+            token: new_token().into(),
         }
     }
 
@@ -68,6 +73,7 @@ impl AppState {
             engine: None,
             source: Arc::new(source),
             save_lock: Arc::default(),
+            token: new_token().into(),
         }
     }
 
@@ -128,20 +134,28 @@ pub fn open_browser(url: &str) {
         .spawn();
 }
 
-/// Binds on localhost and serves in the background. Returns the base URL.
+/// Binds on localhost and serves in the background. Returns the URL to open, which carries the
+/// access token.
 pub async fn serve(state: AppState, port: u16) -> Result<String> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .with_context(|| format!("binding 127.0.0.1:{port} for the web UI (try --port)"))?;
     let addr = listener.local_addr()?;
-    let app = router(state);
+    let page = if state.engine.is_some() { "/" } else { "/edit" };
+    let url = format!("http://{addr}{page}?token={}", state.token);
+    let app = router(state, addr.port());
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    Ok(format!("http://{addr}"))
+    Ok(url)
 }
 
-pub fn router(state: AppState) -> Router {
+fn router(state: AppState, port: u16) -> Router {
+    let auth = Arc::new(Auth {
+        token: state.token.clone(),
+        // Cookies aren't scoped by port, so two runs on one machine need different names.
+        cookie: format!("procgraph_{port}"),
+    });
     Router::new()
         // Client-side routes (see assets/router.js): each serves its page, which reads the URL.
         .route("/", get(index))
@@ -162,9 +176,117 @@ pub fn router(state: AppState) -> Router {
         .route("/api/events", get(events))
         .merge(config_api::routes())
         .fallback(static_asset)
+        .layer(middleware::from_fn_with_state(auth, require_token))
         .layer(middleware::from_fn(local_only))
         .with_state(state)
 }
+
+fn new_token() -> String {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .expect("reading /dev/urandom for the web UI token");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+struct Auth {
+    token: Arc<str>,
+    cookie: String,
+}
+
+impl Auth {
+    fn matches(&self, given: &str) -> bool {
+        let (a, b) = (self.token.as_bytes(), given.as_bytes());
+        a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
+    }
+
+    /// Carries the token as `Authorization: Bearer` (scripts) or as our cookie (the browser).
+    fn authorized(&self, headers: &HeaderMap) -> bool {
+        let bearer = headers
+            .get_all(header::AUTHORIZATION)
+            .iter()
+            .filter_map(|v| v.to_str().ok()?.strip_prefix("Bearer "));
+        let cookies = headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';'))
+            .filter_map(|c| c.trim().split_once('='))
+            .filter(|(name, _)| *name == self.cookie)
+            .map(|(_, value)| value);
+        bearer.chain(cookies).any(|t| self.matches(t.trim()))
+    }
+}
+
+/// Lets through only requests that know this run's token, so other local users and processes
+/// can't drive the API (`local_only` admits any client that sends no Origin). The link
+/// procgraph prints has `?token=`; opening it swaps the token for a cookie and redirects to
+/// the same page without it, keeping the token out of the address bar and history.
+async fn require_token(State(auth): State<Arc<Auth>>, req: Request, next: Next) -> Response {
+    if req.method() == Method::GET
+        && let Some((token, rest)) = take_token(req.uri())
+    {
+        if !auth.matches(token) {
+            return unauthorized(req.uri().path());
+        }
+        // `//host` would be read as another site.
+        let path = format!("/{}", req.uri().path().trim_start_matches('/'));
+        let location = if rest.is_empty() {
+            path
+        } else {
+            format!("{path}?{rest}")
+        };
+        let cookie = format!(
+            "{}={}; HttpOnly; SameSite=Strict; Path=/",
+            auth.cookie, auth.token
+        );
+        return (
+            StatusCode::SEE_OTHER,
+            [(header::SET_COOKIE, cookie), (header::LOCATION, location)],
+        )
+            .into_response();
+    }
+    if !auth.authorized(req.headers()) {
+        return unauthorized(req.uri().path());
+    }
+    next.run(req).await
+}
+
+/// The `token` query parameter and the rest of the query without it.
+fn take_token(uri: &Uri) -> Option<(&str, String)> {
+    let mut token = None;
+    let mut rest = Vec::new();
+    for pair in uri.query()?.split('&') {
+        match pair.strip_prefix("token=") {
+            Some(t) => token = Some(t),
+            None => rest.push(pair),
+        }
+    }
+    Some((token?, rest.join("&")))
+}
+
+fn unauthorized(path: &str) -> Response {
+    if path.starts_with("/api/") {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "unauthorized: missing or wrong access token",
+        )
+            .into_response();
+    }
+    (StatusCode::UNAUTHORIZED, Html(UNAUTHORIZED_HTML)).into_response()
+}
+
+const UNAUTHORIZED_HTML: &str = r#"<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>procgraph</title>
+<body style="font: 15px/1.5 system-ui, sans-serif; max-width: 36em; margin: 4em auto; padding: 0 16px">
+<h1 style="font-size: 1.2em">Open procgraph's link to get in</h1>
+<p>The dashboard needs this run's access token. Open the link procgraph printed in your
+terminal (it ends in <code>?token=…</code>). Each run makes a new one, so a link from an earlier
+run won't work.</p>
+"#;
 
 /// Rejects requests that didn't come from a page served by us on this machine. The Host check
 /// stops DNS rebinding; the Origin check stops other sites from POSTing to localhost (which
@@ -478,5 +600,42 @@ mod tests {
             &get,
             &[("upgrade", "websocket"), ("origin", "https://evil.example")]
         ));
+    }
+
+    #[test]
+    fn token_rules() {
+        let auth = Auth {
+            token: "abc123".into(),
+            cookie: "procgraph_4545".into(),
+        };
+        let ok = |pairs: &[(&'static str, &str)]| auth.authorized(&headers(pairs));
+        assert!(!ok(&[]));
+        assert!(ok(&[("authorization", "Bearer abc123")]));
+        assert!(!ok(&[("authorization", "Bearer abc124")]));
+        assert!(!ok(&[("authorization", "Bearer abc12")]));
+        assert!(!ok(&[("authorization", "abc123")]));
+        assert!(ok(&[("cookie", "a=1; procgraph_4545=abc123; b=2")]));
+        assert!(!ok(&[("cookie", "procgraph_4546=abc123")]));
+        assert!(!ok(&[("cookie", "procgraph_4545=nope")]));
+
+        let uri = |s: &str| s.parse::<Uri>().unwrap();
+        assert_eq!(
+            take_token(&uri("/?token=abc")),
+            Some(("abc", String::new()))
+        );
+        assert_eq!(
+            take_token(&uri("/edit?view=yaml&token=abc&x=1")),
+            Some(("abc", "view=yaml&x=1".into()))
+        );
+        assert_eq!(take_token(&uri("/?view=yaml")), None);
+        assert_eq!(take_token(&uri("/")), None);
+    }
+
+    #[test]
+    fn tokens_are_random_hex() {
+        let (a, b) = (new_token(), new_token());
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
     }
 }

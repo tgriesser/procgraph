@@ -1,6 +1,7 @@
 import { ConfigDoc, envValue } from '/config-doc.js';
 import { drawGraph } from '/graph.js';
 import { yamlTokens } from '/highlight.js';
+import { offlineOverlay, probe } from '/offline.js';
 import { formatEditor, navigate, parseEditor } from '/router.js';
 import {
   DURATION,
@@ -17,6 +18,8 @@ const LINE = 20;
 
 const state = {
   file: null,
+  /** The path procgraph is editing now, when it isn't the one this page loaded. */
+  movedTo: null,
   doc: null,
   /** The text as last loaded from or written to disk. */
   saved: '',
@@ -58,6 +61,7 @@ const dirty = () => state.doc.text !== state.saved;
 async function api(path, opts = {}) {
   const res = await fetch(path, { headers: { 'content-type': 'application/json' }, ...opts });
   const body = await res.json().catch(() => ({}));
+  if (res.status === 401) throw Object.assign(new Error('procgraph was restarted; open the link it printed in the terminal, then try again'), { status: 401, body });
   if (!res.ok) throw Object.assign(new Error(body.error ?? `${res.status} ${res.statusText}`), { status: res.status, body });
   return body;
 }
@@ -1096,6 +1100,7 @@ function renderPreview() {
 // ---------- saving ----------
 
 async function save({ applyRun = false, force = false, base = state.version } = {}) {
+  if (state.movedTo) return toast(`Not saved: procgraph is now editing ${state.movedTo}`, true);
   const text = state.doc.text;
   let res;
   try {
@@ -1195,6 +1200,7 @@ function wire() {
   document.addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
+      if (offline.open) return;
       if (document.activeElement === ta) state.doc.load(ta.value);
       save({ applyRun: e.shiftKey && state.file.live });
     }
@@ -1208,6 +1214,58 @@ function wire() {
   });
 }
 
+// ---------- connection ----------
+
+// The editor has no live socket, so it checks in on a timer while the tab is visible.
+const CHECK_MS = 3000;
+const RETRY_MS = 1500;
+
+const offline = offlineOverlay(
+  {
+    lost: ['Lost connection to procgraph', 'procgraph isn’t running anymore, so changes can’t be saved. Your edits are still here: start procgraph again and keep going. Trying to reconnect…'],
+    locked: ['procgraph was restarted', 'Open the link it printed in the terminal (it ends in ?token=…). This page picks it up and keeps your edits.'],
+    moved: () => [
+      'procgraph is editing another file',
+      `It’s now editing ${state.movedTo}. Saving here would write these edits into that file. Copy anything you want to keep, then open it.`,
+      'Open that file',
+    ],
+  },
+  (kind) => (kind === 'moved' ? location.reload() : checkConnection()),
+);
+
+let connTimer;
+let wasDown = false;
+async function checkConnection() {
+  if (state.movedTo) return;
+  clearTimeout(connTimer);
+  let kind = await probe('/api/config');
+  if (kind === 'ok') kind = wasDown ? await rejoin() : null;
+  wasDown = kind !== null;
+  offline.set(kind, { now: kind === 'moved' });
+  // Another file is final: only a reload gets out of it.
+  if (kind === 'moved' || document.hidden) return;
+  clearTimeout(connTimer);
+  connTimer = setTimeout(checkConnection, kind ? RETRY_MS : CHECK_MS);
+}
+
+/** Back in touch after an outage: the server may now be a different run, or another file. */
+async function rejoin() {
+  let f;
+  try {
+    f = await api('/api/config');
+  } catch {
+    return 'lost';
+  }
+  if (f.path !== state.file.path) {
+    state.movedTo = f.path;
+    if (!dirty()) location.reload();
+    return 'moved';
+  }
+  Object.assign(state.file, { live: f.live, selection: f.selection, profile: f.profile });
+  renderHeader();
+  return null;
+}
+
 async function init() {
   wire();
   const f = await api('/api/config');
@@ -1218,6 +1276,10 @@ async function init() {
   applyRoute(parseEditor(location));
   syncUrl('replace');
   renderAll();
+  connTimer = setTimeout(checkConnection, CHECK_MS);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) checkConnection();
+  });
 }
 
 init().catch((e) => {

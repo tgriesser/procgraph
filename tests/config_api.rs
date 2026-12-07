@@ -22,9 +22,21 @@ targets:
 
 struct Http {
     addr: String,
+    token: String,
 }
 
 impl Http {
+    /// From the URL `serve` returns, which carries the access token.
+    fn new(url: &str) -> Http {
+        let rest = url.trim_start_matches("http://");
+        let (addr, query) = rest.split_once('/').unwrap();
+        let token = query.split_once("token=").unwrap().1;
+        Http {
+            addr: addr.into(),
+            token: token.into(),
+        }
+    }
+
     async fn request(
         &self,
         method: &str,
@@ -38,6 +50,7 @@ impl Http {
         if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
             req.push_str(&format!("Host: {}\r\n", self.addr));
         }
+        req.push_str(&format!("Authorization: Bearer {}\r\n", self.token));
         for (k, v) in headers {
             req.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -78,9 +91,7 @@ fn source(path: &Path) -> ConfigSource {
 
 async fn editor(path: &Path) -> Http {
     let url = serve(AppState::edit(source(path)), 0).await.unwrap();
-    Http {
-        addr: url.trim_start_matches("http://").to_string(),
-    }
+    Http::new(&url)
 }
 
 fn tmp() -> (tempfile::TempDir, PathBuf) {
@@ -260,9 +271,7 @@ async fn save_and_apply_reloads_the_run() {
     let url = serve(AppState::run(engine.clone(), source(&path)), 0)
         .await
         .unwrap();
-    let http = Http {
-        addr: url.trim_start_matches("http://").to_string(),
-    };
+    let http = Http::new(&url);
 
     let (_, current) = http.get("/api/config").await;
     assert_eq!(current["live"], true);
@@ -313,11 +322,10 @@ async fn launcher_starts_the_server_once_and_falls_back_to_a_free_port() {
 
     let launcher = Launcher::new(AppState::edit(source(&path)), busy, false);
     let url = launcher.url().await.unwrap();
-    assert!(!url.ends_with(&format!(":{busy}")), "{url}");
+    assert!(!url.contains(&format!(":{busy}/")), "{url}");
+    assert!(url.contains("/edit?token="), "{url}");
     assert_eq!(launcher.url().await.unwrap(), url, "started once");
-    let http = Http {
-        addr: url.trim_start_matches("http://").to_string(),
-    };
+    let http = Http::new(&url);
     assert_eq!(http.get("/api/config").await.0, 200);
 
     let fixed = Launcher::new(AppState::edit(source(&path)), busy, true);
