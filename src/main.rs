@@ -204,7 +204,8 @@ struct WebOptions {
 
 async fn run(plan: Plan, source: ConfigSource, ui: UiKind, web: WebOptions) -> Result<i32> {
     let engine = Engine::start(plan)?;
-    // Subscribe before anything awaits so no early events are missed.
+    // The engine is already running on other threads; each UI catches up on what happened
+    // before this from the engine's current state.
     let rx = engine.subscribe();
     let state = ui::web::AppState::run(engine.clone(), source.clone());
     let launcher = ui::web::Launcher::new(state, web.port, web.port_fixed);
